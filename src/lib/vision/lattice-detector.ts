@@ -16,7 +16,13 @@
  */
 
 import type { Color } from '../cube/model';
-import { COLOR_IDS, classifyPixelRel, grayWorldGains } from './color-classify';
+import {
+  COLOR_IDS,
+  GAIN_MAX,
+  GAIN_MIN,
+  classifyPixelIndex,
+  grayWorldGains,
+} from './color-classify';
 
 export interface PixelData {
   width: number;
@@ -57,6 +63,8 @@ export interface DetectPrior {
   cx: number;
   cy: number;
   pitch: number;
+  /** 点阵 u 轴角度（弧度），供快速路径直接复用上帧点阵方向 */
+  angle: number;
 }
 
 // ---- 调参常量（320×240 基准） -------------------------------------------
@@ -95,6 +103,18 @@ const matchUsesScratch = new Int32Array(POOL_SIZE + 16);
 const matchMaxUseScratch = new Int8Array(POOL_SIZE + 16);
 /** 噪点洞回填的邻域票数缓冲（模块级复用，避免每次检测分配） */
 const holeCounts = new Int32Array(6);
+/** 连通域标签缓冲（模块级复用，避免每帧 300KB 分配 + GC 压力） */
+let labelsScratch: Int32Array | null = null;
+/** 形态学（腐蚀/洞回填）中转缓冲（模块级复用） */
+let morphScratch: Int8Array | null = null;
+/** 8×8 局部亮度盒统计缓冲（模块级复用） */
+let boxSumScratch: Float32Array | null = null;
+let boxCntScratch: Int32Array | null = null;
+let boxMeanScratch: Float32Array | null = null;
+/** 读色白参考：白贴纸的中性比（min/max）下限；黄色最高约 0.63，白面≥0.7 */
+const WHITE_REF_RATIO_MIN = 0.68;
+/** 白参考候选的最低亮度（排除暗部黑框/黑缝） */
+const WHITE_REF_LUMA_MIN = 40;
 const PITCH_MIN = 5;
 const PITCH_MAX_REFIT = 2.2; // 精修后格距相对初值倍数上限
 const ORTHO_COS_MAX = 0.35; // 精修后两轴须接近正交
@@ -111,14 +131,15 @@ interface Component {
   maxY: number;
 }
 
-/** 同色 4-连通域：返回带统计的组件列表（未过滤） */
+/** 同色 4-连通域：返回带统计的组件列表（未过滤）；labels 为复用缓冲 */
 function connectedComponents(
   pd: PixelData,
   cls: Int8Array,
+  labels: Int32Array,
 ): Component[] {
   const { width, height } = pd;
   const n = width * height;
-  const labels = new Int32Array(n).fill(0);
+  labels.fill(0);
   const parent: number[] = [0];
   let next = 0;
 
@@ -357,13 +378,19 @@ function selectSizeBands(comps: Component[]): SizeBand[] {
 /** 廉价预检：某点附近是否有面积相仿的块（过滤垃圾假设，避免整套匹配） */
 function hasComponentNear(
   comps: Component[],
-  p: Vec2,
+  px: number,
+  py: number,
   tol: number,
   refArea: number,
 ): boolean {
+  const tol2 = tol * tol;
+  const lo = AREA_MATCH_LO * refArea;
+  const hi = AREA_MATCH_HI * refArea;
   for (const c of comps) {
-    if (c.area < AREA_MATCH_LO * refArea || c.area > AREA_MATCH_HI * refArea) continue;
-    if (Math.hypot(c.cx - p.x, c.cy - p.y) < tol) return true;
+    if (c.area < lo || c.area > hi) continue;
+    const dx = c.cx - px;
+    const dy = c.cy - py;
+    if (dx * dx + dy * dy < tol2) return true;
   }
   return false;
 }
@@ -378,6 +405,9 @@ function matchLattice(
   matchesOut.length = 0;
   const pitch = latticePitch(l);
   const tol = MATCH_RADIUS * pitch;
+  const tol2 = tol * tol;
+  const lo = AREA_MATCH_LO * refArea;
+  const hi = AREA_MATCH_HI * refArea;
   // 粘连块（同色贴纸被 1~2px 桥焊穿）面积约为单贴纸的 2~3 倍，
   // 质心落在两格之间 —— 允许按面积占用多个格子，配包含式命中
   const uses = matchUsesScratch;
@@ -388,20 +418,22 @@ function matchLattice(
   }
   for (let j = 0; j < 3; j++) {
     for (let i = 0; i < 3; i++) {
-      const c = cellCenter(l, i, j);
+      const cx = l.ox + i * l.ux + j * l.vx;
+      const cy = l.oy + i * l.uy + j * l.vy;
       let bestIdx = -1;
-      let bestDist = Infinity;
+      let bestDist2 = Infinity;
       for (let k = 0; k < comps.length; k++) {
         if (uses[k] >= maxUse[k]) continue;
         const comp = comps[k];
-        if (comp.area < AREA_MATCH_LO * refArea || comp.area > AREA_MATCH_HI * refArea) continue;
-        const d = Math.hypot(comp.cx - c.x, comp.cy - c.y);
+        if (comp.area < lo || comp.area > hi) continue;
+        const dx = comp.cx - cx;
+        const dy = comp.cy - cy;
+        const d2 = dx * dx + dy * dy;
         // 半径命中，或格心落在块包围盒内（粘连块的质心在两格之间，
         // 但包围盒覆盖两格，按包含关系照样可判这两格"有贴纸"）
-        const contained =
-          c.x >= comp.minX && c.x <= comp.maxX && c.y >= comp.minY && c.y <= comp.maxY;
-        if ((d < tol || contained) && d < bestDist) {
-          bestDist = d;
+        const contained = cx >= comp.minX && cx <= comp.maxX && cy >= comp.minY && cy <= comp.maxY;
+        if ((d2 < tol2 || contained) && d2 < bestDist2) {
+          bestDist2 = d2;
           bestIdx = k;
         }
       }
@@ -481,6 +513,8 @@ function refitLattice(matches: Match[], l0: Lattice): Lattice | null {
 
 interface PipelineHead {
   gains: [number, number, number];
+  /** 8×8 局部亮度盒均值（读色阶段算 vRel 用，与分类遍一致） */
+  boxMean: Float32Array;
   cls: Int8Array;
   coloredRatio: number;
   all: Component[];
@@ -488,6 +522,46 @@ interface PipelineHead {
   bands: ReturnType<typeof selectSizeBands>;
   pool: Component[];
   seeds: Component[];
+}
+
+/**
+ * 读色白参考增益：用"最白贴纸"（中性比 min/max 最高且够亮）作为白参考
+ * 反推各通道增益；找不到白贴纸（如无白面、均匀强暖光把白压到中性比 <
+ * 阈值）则回退整帧灰世界增益。
+ *
+ * 为什么不用整帧灰世界读色：暖色背景（书架/木桌）会让灰世界误判"暖光"，
+ * 蓝增益被拉到 1.28，把黄贴纸 (253,253,159) 压成低饱和"白"。
+ */
+function estimateReadoutGains(
+  mr: Float32Array,
+  mg: Float32Array,
+  mb: Float32Array,
+  fallback: [number, number, number],
+): [number, number, number] {
+  let bestIdx = -1;
+  let bestRatio = -1;
+  for (let k = 0; k < 9; k++) {
+    const r = mr[k];
+    const g = mg[k];
+    const b = mb[k];
+    const mx = Math.max(r, g, b);
+    if (mx < WHITE_REF_LUMA_MIN) continue;
+    const mn = Math.min(r, g, b);
+    const ratio = mn / mx;
+    if (ratio > bestRatio) {
+      bestRatio = ratio;
+      bestIdx = k;
+    }
+  }
+  if (bestIdx >= 0 && bestRatio >= WHITE_REF_RATIO_MIN) {
+    const r = mr[bestIdx];
+    const g = mg[bestIdx];
+    const b = mb[bestIdx];
+    const avg = (r + g + b) / 3;
+    const clamp = (x: number): number => Math.min(GAIN_MAX, Math.max(GAIN_MIN, x));
+    return [clamp(avg / r), clamp(avg / g), clamp(avg / b)];
+  }
+  return fallback;
 }
 
 /** 检测管线前半段：分类 → 连通域 → 形状过滤 → 尺寸档 → 候选池/种子 */
@@ -503,8 +577,24 @@ function runPipelineHead(pd: PixelData): PipelineHead {
   let sumB = 0;
   const bw = Math.ceil(width / CONTRAST_BOX);
   const bh = Math.ceil(height / CONTRAST_BOX);
-  const boxSum = new Float32Array(bw * bh);
-  const boxCnt = new Int32Array(bw * bh);
+  const boxN = bw * bh;
+  let boxSum: Float32Array;
+  let boxCnt: Int32Array;
+  let boxMean: Float32Array;
+  if (boxSumScratch && boxCntScratch && boxMeanScratch && boxSumScratch.length >= boxN) {
+    boxSum = boxSumScratch;
+    boxCnt = boxCntScratch;
+    boxMean = boxMeanScratch;
+    boxSum.fill(0);
+    boxCnt.fill(0);
+  } else {
+    boxSum = new Float32Array(boxN);
+    boxCnt = new Int32Array(boxN);
+    boxMean = new Float32Array(boxN);
+    boxSumScratch = boxSum;
+    boxCntScratch = boxCnt;
+    boxMeanScratch = boxMean;
+  }
   for (let y = 0; y < height; y++) {
     const brow = ((y / CONTRAST_BOX) | 0) * bw;
     for (let x = 0; x < width; x++) {
@@ -522,8 +612,7 @@ function runPipelineHead(pd: PixelData): PipelineHead {
   }
   // 灰世界修色偏（不做亮度增益：会把整帧传感器噪点放进分类器）
   const [gr, gg, gb] = grayWorldGains(sumR, sumG, sumB, n);
-  const boxMean = new Float32Array(bw * bh);
-  for (let k = 0; k < boxMean.length; k++) boxMean[k] = boxSum[k] / Math.max(boxCnt[k], 1);
+  for (let k = 0; k < boxN; k++) boxMean[k] = boxSum[k] / Math.max(boxCnt[k], 1);
 
   // 第二遍：归一化 + 局部对比度分类
   const cls = new Int8Array(n).fill(-1);
@@ -536,22 +625,31 @@ function runPipelineHead(pd: PixelData): PipelineHead {
       const g = data[p + 1] * gg;
       const b = data[p + 2] * gb;
       const bg = boxMean[brow + ((x / CONTRAST_BOX) | 0)];
-      const vRel = (0.299 * r + 0.587 * g + 0.114 * b) / Math.max(bg, 10);
-      const c = classifyPixelRel(r, g, b, vRel);
-      if (c) {
-        cls[y * width + x] = COLOR_IDS.indexOf(c);
+      const c = classifyPixelIndex(r, g, b, bg);
+      if (c >= 0) {
+        cls[y * width + x] = c;
         colored++;
       }
     }
   }
 
-  // 1px 腐蚀（4 邻域）：贴纸间/面间的 1~2px 同色桥被 JPEG 压缩与
-  // 边缘误分类焊穿，粘连块质心落在两格之间导致两格全丢（真机照片
-  // "顶行整排丢失"根因）。贴纸 15×17 腐蚀后仍有 13×15 核心，桥必断
-  const eroded = cls.slice();
+  // 形态学两遍合一（旧实现：两次 slice + 两次 set 共 4 次全帧拷贝；
+  // 现：一次 copy + 两个就地计算遍，零分配）：
+  //   第 1 遍（腐蚀断桥，4 邻域）：cls → morph。贴纸间/面间 1~2px 同色桥
+  //     被 JPEG 压缩与边缘误分类焊穿，粘连块质心落在两格之间导致两格全丢。
+  //   第 2 遍（噪点洞回填，8 邻域）：morph → cls。高光黑斑会把整张贴纸打成
+  //     碎片；规则：未分类像素 8 邻域 ≥7 个同类才采纳（贴纸间 1px 黑缝两侧
+  //     同类邻居最多 6 个，不会被填掉、不加剧粘连）。
+  let morph = morphScratch;
+  if (!morph || morph.length < n) {
+    morph = new Int8Array(n);
+    morphScratch = morph;
+  }
+  morph.set(cls);
   for (let y = 1; y < height - 1; y++) {
+    const row = y * width;
     for (let x = 1; x < width - 1; x++) {
-      const i = y * width + x;
+      const i = row + x;
       const id = cls[i];
       if (id < 0) continue;
       if (
@@ -560,42 +658,46 @@ function runPipelineHead(pd: PixelData): PipelineHead {
         cls[i - width] !== id ||
         cls[i + width] !== id
       ) {
-        eroded[i] = -1;
+        morph[i] = -1;
       }
     }
   }
-  cls.set(eroded);
-
-  // 贴纸内部噪点洞回填：高光黑斑会把整张贴纸打成碎片（真机照片
-  // 碎裂根因）。规则：未分类像素的 8 邻域 ≥7 个同类才采纳 ——
-  // 贴纸间 1px 黑缝两侧同类邻居最多 6 个，不会被填掉（不加剧粘连）
-  const filled = cls.slice();
   for (let y = 1; y < height - 1; y++) {
+    const row = y * width;
     for (let x = 1; x < width - 1; x++) {
-      const i = y * width + x;
-      if (cls[i] >= 0) continue;
+      const i = row + x;
+      const id = morph[i];
+      if (id >= 0) {
+        cls[i] = id;
+        continue;
+      }
+      cls[i] = -1; // 先落为未分类（被腐蚀掉或原本未分类）
       const counts = holeCounts;
       counts.fill(0);
       for (let dy = -1; dy <= 1; dy++) {
         for (let dx = -1; dx <= 1; dx++) {
           if (dx === 0 && dy === 0) continue;
-          const id = cls[i + dy * width + dx];
-          if (id >= 0) counts[id]++;
+          const nid = morph[i + dy * width + dx];
+          if (nid >= 0) counts[nid]++;
         }
       }
-      for (let id = 0; id < 6; id++) {
-        if (counts[id] >= 7) {
-          filled[i] = id;
+      for (let cid = 0; cid < 6; cid++) {
+        if (counts[cid] >= 7) {
+          cls[i] = cid;
           colored++;
           break;
         }
       }
     }
   }
-  cls.set(filled);
 
   // 候选贴纸块：连通域 + 自身形状过滤
-  const all = connectedComponents(pd, cls);
+  let labels = labelsScratch;
+  if (!labels || labels.length < n) {
+    labels = new Int32Array(n);
+    labelsScratch = labels;
+  }
+  const all = connectedComponents(pd, cls, labels);
   const comps: Component[] = [];
   const maxArea = n * MAX_COMPONENT_AREA_RATIO;
   for (const c of all) {
@@ -632,6 +734,7 @@ function runPipelineHead(pd: PixelData): PipelineHead {
   }
   return {
     gains: [gr, gg, gb],
+    boxMean,
     cls,
     coloredRatio: colored / n,
     all,
@@ -650,7 +753,7 @@ export function debugFacePipeline(pd: PixelData): PipelineHead {
 export function detectFace(pd: PixelData, prior?: DetectPrior | null): FaceDetection {
   const { width, height, data } = pd;
   const head = runPipelineHead(pd);
-  const { cls, comps, pool, seeds, coloredRatio } = head;
+  const { gains, boxMean, comps, pool, seeds, coloredRatio } = head;
 
   const empty: FaceDetection = {
     ok: false,
@@ -687,7 +790,40 @@ export function detectFace(pd: PixelData, prior?: DetectPrior | null): FaceDetec
   const matches: Match[] = [];
   let best: { lattice: Lattice; matches: Match[]; score: number } | null = null;
 
-  for (const seed of seeds) {
+  // 先验快速路径：上帧点阵方向/格距在 1.5s 内时，先按上帧点阵直接
+  // 匹配 + 最小二乘精修。稳态扫描（手持不动等稳定判定）绝大多数帧走
+  // 这里，省掉整轮"种子×邻居假设×摆位"暴力搜索；未命中则回退暴力
+  // 搜索，准确率不受影响。
+  if (prior) {
+    const pu0 = prior.pitch;
+    const ux = Math.cos(prior.angle);
+    const uy = Math.sin(prior.angle);
+    const refArea = pu0 * pu0 * 0.45;
+    const priorLattice: Lattice = {
+      ox: prior.cx - pu0 * ux + pu0 * uy,
+      oy: prior.cy - pu0 * uy - pu0 * ux,
+      ux: pu0 * ux,
+      uy: pu0 * uy,
+      vx: -pu0 * uy,
+      vy: pu0 * ux,
+    };
+    const pm0 = matchLattice(priorLattice, pool, refArea, matches);
+    if (pm0 >= MIN_MATCHES && matches.some((m) => m.i === 1 && m.j === 1)) {
+      const refined = refitLattice(matches, priorLattice) ?? priorLattice;
+      const pm1: Match[] = [];
+      const pcnt = matchLattice(refined, pool, refArea, pm1);
+      if (pcnt >= MIN_MATCHES && pm1.some((m) => m.i === 1 && m.j === 1)) {
+        const occPitch = latticePitch(refined);
+        const occAreas = pm1.map((m) => Math.min(m.comp.area, 2 * occPitch * occPitch));
+        const occMean = occAreas.reduce((a, b) => a + b, 0) / Math.max(occAreas.length, 1);
+        if (occMean >= MIN_CELL_OCCUPANCY * occPitch * occPitch) {
+          best = { lattice: refined, matches: pm1, score: pcnt * 10 };
+        }
+      }
+    }
+  }
+
+  if (!best) for (const seed of seeds) {
     // 邻居假设（按间距分箱投票）：真间距有 4 个支持者（四枚相邻贴纸
     // 距离相同），紧贴魔方的杂物间距是孤例 —— 纯"最近 N 个"会让
     // 杂物间距挤掉真间距假设。
@@ -784,7 +920,15 @@ export function detectFace(pd: PixelData, prior?: DetectPrior | null): FaceDetec
             };
             // 廉价预检：中心格附近必须有面积相仿的块，绝大多数
             // 垃圾假设在此出局，不做整套 9 格匹配
-            if (!hasComponentNear(pool, cellCenter(l0, 1, 1), MATCH_RADIUS * pitch0, seed.area)) {
+            if (
+              !hasComponentNear(
+                pool,
+                l0.ox + l0.ux + l0.vx,
+                l0.oy + l0.uy + l0.vy,
+                MATCH_RADIUS * pitch0,
+                seed.area,
+              )
+            ) {
               continue;
             }
             const m0 = matchLattice(l0, pool, seed.area, matches);
@@ -833,15 +977,60 @@ export function detectFace(pd: PixelData, prior?: DetectPrior | null): FaceDetec
 
   if (!best) return empty;
 
-  // 读色：先规范化轴向（u→右 / v→下），再按精修点阵逐格采样
+  // 读色：先规范化轴向（u→右 / v→下），再按精修点阵逐格采样。
+  // 读色用的白平衡与几何分类不同：几何分类沿整帧灰世界（找色块够用），
+  // 读色改"最白贴纸自参考"（找不到白贴纸才回退灰世界），见 estimateReadoutGains。
   const l = canonicalizeLattice(best.lattice);
   const pitch = latticePitch(l);
   const sampleR = Math.max(1, Math.round(SAMPLE_RADIUS * pitch));
   const colors: (Color | null)[] = [];
   const cellConfidence: number[] = [];
-  const tally = new Int32Array(6);
+  const boxW = Math.ceil(width / CONTRAST_BOX);
+
+  // 第一遍：逐格采样原始 RGB 均值 + 亮度（白参考 + meanLuma）
+  const cellMeanR = new Float32Array(9);
+  const cellMeanG = new Float32Array(9);
+  const cellMeanB = new Float32Array(9);
   let lumaSum = 0;
   let lumaCount = 0;
+  for (let j = 0; j < 3; j++) {
+    for (let i = 0; i < 3; i++) {
+      const c = cellCenter(l, i, j);
+      const x0 = Math.round(c.x);
+      const y0 = Math.round(c.y);
+      let sr = 0;
+      let sg = 0;
+      let sb = 0;
+      let lum = 0;
+      let cnt = 0;
+      for (let dy = -sampleR; dy <= sampleR; dy++) {
+        for (let dx = -sampleR; dx <= sampleR; dx++) {
+          const x = x0 + dx;
+          const y = y0 + dy;
+          if (x < 0 || y < 0 || x >= width || y >= height) continue;
+          const p = (y * width + x) * 4;
+          sr += data[p];
+          sg += data[p + 1];
+          sb += data[p + 2];
+          lum += 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+          cnt++;
+        }
+      }
+      const ci = j * 3 + i;
+      if (cnt >= CELL_MIN_PIXELS) {
+        cellMeanR[ci] = sr / cnt;
+        cellMeanG[ci] = sg / cnt;
+        cellMeanB[ci] = sb / cnt;
+        lumaSum += lum / cnt / 255;
+        lumaCount++;
+      }
+    }
+  }
+
+  const [gr2, gg2, gb2] = estimateReadoutGains(cellMeanR, cellMeanG, cellMeanB, gains);
+
+  // 第二遍：用白参考增益重分类逐格采样窗口，多数表决
+  const tally = new Int32Array(6);
   for (let j = 0; j < 3; j++) {
     for (let i = 0; i < 3; i++) {
       tally.fill(0);
@@ -854,18 +1043,17 @@ export function detectFace(pd: PixelData, prior?: DetectPrior | null): FaceDetec
           const x = x0 + dx;
           const y = y0 + dy;
           if (x < 0 || y < 0 || x >= width || y >= height) continue;
-          const idx = y * width + x;
-          const id = cls[idx];
-          if (id >= 0) {
-            tally[id]++;
+          const p = (y * width + x) * 4;
+          const r = data[p] * gr2;
+          const g = data[p + 1] * gg2;
+          const b = data[p + 2] * gb2;
+          const bg = boxMean[((y / CONTRAST_BOX) | 0) * boxW + ((x / CONTRAST_BOX) | 0)];
+          const col = classifyPixelIndex(r, g, b, bg);
+          if (col >= 0) {
+            tally[col]++;
             total++;
           }
         }
-      }
-      if (total >= CELL_MIN_PIXELS) {
-        const pi = (y0 * width + x0) * 4;
-        lumaSum += (0.299 * data[pi] + 0.587 * data[pi + 1] + 0.114 * data[pi + 2]) / 255;
-        lumaCount++;
       }
       let bestId = -1;
       let bestN = 0;

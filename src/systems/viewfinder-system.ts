@@ -384,6 +384,7 @@ export class ViewfinderFlowSystem extends createSystem({
         cx: result.gridBox.cx,
         cy: result.gridBox.cy,
         pitch: result.gridBox.pitch,
+        angle: result.gridBox.angle,
       };
       this.priorTime = nowS;
     }

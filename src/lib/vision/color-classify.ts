@@ -40,33 +40,30 @@ export const COLOR_IDS: readonly (Color | null)[] = [
  * 暗部下限一旦放宽，传感器噪点会被整帧放进来（真机块数飙到 300~400）。
  * 白面 AE 压暗由白色门槛的相对下调覆盖，无需增益。
  */
-export function classifyPixelRel(r: number, g: number, b: number, vRel: number): Color | null {
-  // 增益后的通道值超出 255 必须削顶（真实传感器同样削顶）：不削顶时
-  // 亮白像素的蓝通道"虚高"到 3xx，s/h 被扭曲成蓝 —— 真机照片里
-  // 三处高光白贴纸全部误读成蓝的根因
-  if (r > 255) r = 255;
-  if (g > 255) g = 255;
-  if (b > 255) b = 255;
+/**
+ * 核心分类：r/g/b 已削顶到 [0,255]，vRel 已给出 → 颜色索引（-1=未知）。
+ * 返回索引与 COLOR_IDS 对应（0 白 1 红 2 橙 3 黄 4 绿 5 蓝）。
+ */
+function classifyClamped(r: number, g: number, b: number, vRel: number): number {
   const max = Math.max(r, g, b);
   const min = Math.min(r, g, b);
   const v = max / 255;
-  if (v < 0.045) return null; // 绝对黑：传感器底噪，任何局部对比都不救
-  const d = (max - min) / 255;
-  const s = max === 0 ? 0 : d / v;
+  if (v < 0.045) return -1; // 绝对黑：传感器底噪，任何局部对比都不救
+  const s = (max - min) / max;
   const bright = v >= 0.12; // 常规亮度路径
   const rescued = !bright && vRel >= 1.5; // 阴影贴纸：显著亮于局部黑框
-  if (!bright && !rescued) return null;
+  if (!bright && !rescued) return -1;
   // 白：低饱和 + 够亮（绝对亮，或显著亮于局部背景的偏色白）。
   // 救援路径放宽到 s≤0.55：阴影里的白贴纸会被环境染出 0.4~0.55 的
   // 饱和度（q2 真机照片白→蓝误读），真蓝贴纸 s≥0.6 不受影响
   if (bright) {
     if (s <= WHITE_SAT_MAX) {
-      return v >= WHITE_VAL_MIN ? 'white' : null;
+      return v >= WHITE_VAL_MIN ? 0 : -1;
     }
   } else if (s <= 0.55 && vRel >= 2.2) {
-    return 'white';
+    return 0;
   }
-  if (!bright && s < 0.4) return null; // 暗部救援只收高饱和（暗部色相噪声大）
+  if (!bright && s < 0.4) return -1; // 暗部救援只收高饱和（暗部色相噪声大）
   let h: number;
   if (max === r) {
     h = 60 * (((g - b) / (max - min)) % 6);
@@ -76,12 +73,51 @@ export function classifyPixelRel(r: number, g: number, b: number, vRel: number):
     h = 60 * ((r - g) / (max - min) + 4);
   }
   if (h < 0) h += 360;
-  if (h >= RED_HUE_LOW || h < 12) return 'red';
-  if (h < ORANGE_HIGH) return 'orange';
-  if (h < YELLOW_HIGH) return 'yellow';
-  if (h < GREEN_HIGH) return 'green';
-  if (h < BLUE_HIGH) return 'blue';
-  return null; // 紫/粉红等环境色不认
+  if (h >= RED_HUE_LOW || h < 12) return 1;
+  if (h < ORANGE_HIGH) return 2;
+  if (h < YELLOW_HIGH) return 3;
+  if (h < GREEN_HIGH) return 4;
+  if (h < BLUE_HIGH) return 5;
+  return -1; // 紫/粉红等环境色不认
+}
+
+/**
+ * 快速分类：r/g/b 为增益后（可能 >255），bg 为 8×8 局部亮度盒均值。
+ * 返回颜色索引（-1=未知），直接写分类图，避免字符串 + indexOf 开销。
+ * vRel（局部对比救援）只在暗部像素才计算——亮部像素占绝大多数，省掉逐像素除法。
+ */
+export function classifyPixelIndex(r: number, g: number, b: number, bg: number): number {
+  // 增益后的通道值超出 255 必须削顶（真实传感器同样削顶）：不削顶时
+  // 亮白像素的蓝通道"虚高"到 3xx，s/h 被扭曲成蓝 —— 真机照片里
+  // 三处高光白贴纸全部误读成蓝的根因
+  if (r > 255) r = 255;
+  if (g > 255) g = 255;
+  if (b > 255) b = 255;
+  const max = Math.max(r, g, b);
+  const v = max / 255;
+  if (v < 0.045) return -1;
+  if (v < 0.12) {
+    // 阴影贴纸：绝对亮度低但显著亮于局部黑框，才需要 vRel 救援
+    const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+    const vRel = luma / Math.max(bg, 10);
+    if (vRel < 1.5) return -1;
+    return classifyClamped(r, g, b, vRel);
+  }
+  return classifyClamped(r, g, b, 1);
+}
+
+/**
+ * 兼容入口：给定 vRel 的分类（局部对比由调用方算好），返回 Color 或 null。
+ * 注意：不做亮度增益 —— 均匀缩放不改变色相/饱和度，唯一受影响的
+ * 暗部下限一旦放宽，传感器噪点会被整帧放进来（真机块数飙到 300~400）。
+ * 白面 AE 压暗由白色门槛的相对下调覆盖，无需增益。
+ */
+export function classifyPixelRel(r: number, g: number, b: number, vRel: number): Color | null {
+  if (r > 255) r = 255;
+  if (g > 255) g = 255;
+  if (b > 255) b = 255;
+  const i = classifyClamped(r, g, b, vRel);
+  return i >= 0 ? COLOR_IDS[i] : null;
 }
 
 /** 兼容入口：不启用局部对比（vRel=1），行为与纯绝对阈值一致 */
