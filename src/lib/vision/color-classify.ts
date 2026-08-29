@@ -18,10 +18,6 @@ const WHITE_SAT_MAX = 0.34;
 /** 白色判定：亮度下限（亮度归一化后为相对值） */
 const WHITE_VAL_MIN = 0.38;
 
-/** 亮度归一化目标（0..255 域）与增益钳制 */
-const LUMA_TARGET = 118;
-const BRIGHT_GAIN_MIN = 0.5;
-const BRIGHT_GAIN_MAX = 2.5;
 
 export const COLOR_IDS: readonly (Color | null)[] = [
   'white',
@@ -35,16 +31,15 @@ export const COLOR_IDS: readonly (Color | null)[] = [
 /**
  * RGB [0..255]（已做灰世界色偏校正）→ 颜色分类；null = 未知。
  *
- * brightBoost 是亮度归一化增益，只作用于彩色路径的暗部下限：
- * 暗环境里的彩色贴纸被抬回可判区间。白色判定坚持用原始亮度 ——
- * 否则增益会把灰背景（v≈0.29）抬过白线，与边缘白贴纸焊接成巨块。
- * （均匀缩放不改变色相与饱和度，故彩色路径其余判据不受影响。）
+ * 注意：不做亮度增益 —— 均匀缩放不改变色相/饱和度，唯一受影响的
+ * 暗部下限一旦放宽，传感器噪点会被整帧放进来（真机块数飙到 300~400）。
+ * 白面 AE 压暗由白色门槛的相对下调覆盖，无需增益。
  */
-export function classifyPixel(r: number, g: number, b: number, brightBoost = 1): Color | null {
+export function classifyPixel(r: number, g: number, b: number): Color | null {
   const max = Math.max(r, g, b);
   const min = Math.min(r, g, b);
   const v = max / 255;
-  if (v * brightBoost < 0.12) return null; // 阴影/黑（彩色路径接受增益）
+  if (v < 0.12) return null; // 阴影/黑
   const d = (max - min) / 255;
   const s = max === 0 ? 0 : d / v;
   // 白：低饱和 + 原始亮度足够亮（先于色相判定，避免暖光色偏把白吃进黄区）
@@ -92,14 +87,3 @@ export function grayWorldGains(
   return [clamp(avg / mr), clamp(avg / mg), clamp(avg / mb)];
 }
 
-/**
- * 亮度归一化增益：把整帧平均亮度拉回 LUMA_TARGET。
- * 相机自动曝光对着白面压暗整帧时（白贴纸亮度跌破判定线），
- * 增益把画面抬回标准亮度，使阈值成为场景相对值。
- */
-export function brightnessGain(sumR: number, sumG: number, sumB: number, count: number): number {
-  if (count < 500) return 1;
-  const luma = (0.299 * sumR + 0.587 * sumG + 0.114 * sumB) / count;
-  if (luma < 5) return 1; // 近黑，无可信统计
-  return Math.min(BRIGHT_GAIN_MAX, Math.max(BRIGHT_GAIN_MIN, LUMA_TARGET / luma));
-}

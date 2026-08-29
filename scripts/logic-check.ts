@@ -251,6 +251,7 @@ console.log('== 6. 合成图像检测（点阵检测器）==');
       cast?: [number, number, number];
       junk?: boolean;
       dim?: number;
+      bgNoise?: number;
     } = {},
   ): { pd: { width: number; height: number; data: Uint8ClampedArray }; expect: string[] } => {
     const W = 320;
@@ -286,6 +287,10 @@ console.log('== 6. 合成图像检测（点阵检测器）==');
       for (let x = 0; x < W; x++) {
         const bi = (y * W + x) * 4;
         let color: [number, number, number] = [70, 70, 75]; // 中性背景
+        if (opts.bgNoise) {
+          const bgn = 1 + (Math.random() - 0.5) * 2 * opts.bgNoise;
+          color = [70 * bgn, 70 * bgn, 75 * bgn];
+        }
         let inCube = false;
         const dx = x - cx;
         const dy = y - cy;
@@ -387,6 +392,7 @@ console.log('== 6. 合成图像检测（点阵检测器）==');
     cast?: [number, number, number];
     junk?: boolean;
     dim?: number;
+    bgNoise?: number;
   }[] = [
     {
       name: '标准打乱面（含红橙黄绿蓝白）',
@@ -477,6 +483,13 @@ console.log('== 6. 合成图像检测（点阵检测器）==');
       dim: 0.6,
       cast: [1.2, 1.0, 0.8],
     },
+    {
+      name: '背景传感器噪声 18%（锁住"暗部增益放进噪点"回归）',
+      colors: ['y', 'g', 'r', 'w', 'b', 'o', 'g', 'y', 'w'],
+      size: 80,
+      bgNoise: 0.18,
+      junk: true,
+    },
   ];
   for (const c of cases) {
     const { pd, expect } = makeImage(c.colors, {
@@ -490,6 +503,7 @@ console.log('== 6. 合成图像检测（点阵检测器）==');
       cast: c.cast,
       junk: c.junk,
       dim: c.dim,
+      bgNoise: c.bgNoise,
     });
     run(c.name, detectFace(pd), expect);
   }

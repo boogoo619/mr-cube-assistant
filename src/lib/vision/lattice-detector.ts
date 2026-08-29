@@ -16,7 +16,7 @@
  */
 
 import type { Color } from '../cube/model';
-import { COLOR_IDS, classifyPixel, grayWorldGains, brightnessGain } from './color-classify';
+import { COLOR_IDS, classifyPixel, grayWorldGains } from './color-classify';
 
 export interface PixelData {
   width: number;
@@ -61,7 +61,7 @@ export interface DetectPrior {
 
 // ---- 调参常量（320×240 基准） -------------------------------------------
 
-const MIN_CELL_AREA = 6;
+const MIN_CELL_AREA = 9;
 const MAX_COMPONENT_AREA_RATIO = 0.25;
 const OWN_ASPECT_MAX = 0.65;
 const OWN_FILL_MIN = 0.35;
@@ -431,9 +431,8 @@ export function detectFace(pd: PixelData, prior?: DetectPrior | null): FaceDetec
     sumG += data[i * 4 + 1];
     sumB += data[i * 4 + 2];
   }
-  // 灰世界修色偏；亮度增益只传给分类器作用于彩色暗部下限
+  // 灰世界修色偏（不做亮度增益：会把整帧传感器噪点放进分类器）
   const [gr, gg, gb] = grayWorldGains(sumR, sumG, sumB, n);
-  const vb = brightnessGain(sumR, sumG, sumB, n);
 
   // 第二遍：归一化后分类
   const cls = new Int8Array(n).fill(-1);
@@ -443,7 +442,6 @@ export function detectFace(pd: PixelData, prior?: DetectPrior | null): FaceDetec
       data[i * 4] * gr,
       data[i * 4 + 1] * gg,
       data[i * 4 + 2] * gb,
-      vb,
     );
     if (c) {
       cls[i] = COLOR_IDS.indexOf(c);
@@ -567,13 +565,20 @@ export function detectFace(pd: PixelData, prior?: DetectPrior | null): FaceDetec
             const finalMatches: Match[] = [];
             const m1 = matchLattice(latti, pool, seed.area, finalMatches);
             if (m1 < MIN_MATCHES || !finalMatches.some((m) => m.i === 1 && m.j === 1)) continue;
-            // 评分：命中数 × 面积一致性
+            // 评分：命中数 × 面积一致性 × 先验连续性（与上帧点阵贴近加分，
+            // 抑制噪声点阵与真点阵之间来回跳导致的格子频闪）
             const areas = finalMatches.map((m) => m.comp.area);
             const meanArea = areas.reduce((a, b) => a + b, 0) / areas.length;
             const varArea =
               areas.reduce((a, b) => a + (b - meanArea) ** 2, 0) / areas.length;
             const consistency = varArea > 0 ? meanArea / Math.sqrt(varArea) : 10;
-            const score = m1 * 10 + Math.min(consistency, 10);
+            let score = m1 * 10 + Math.min(consistency, 10);
+            if (prior) {
+              const cc = cellCenter(latti, 1, 1);
+              if (Math.hypot(cc.x - prior.cx, cc.y - prior.cy) < 1.6 * prior.pitch) {
+                score += 8;
+              }
+            }
             if (!best || score > best.score) {
               best = { lattice: latti, matches: finalMatches.slice(), score };
             }
