@@ -4,7 +4,7 @@
 
 import { signal } from '@iwsdk/core';
 import type { Color } from '../lib/cube/model';
-import type { GridBox } from '../lib/vision/grid-detector';
+import type { GridBox } from '../lib/vision/lattice-detector';
 
 export type FlowPhase = 'idle' | 'scanning' | 'following' | 'celebrating';
 

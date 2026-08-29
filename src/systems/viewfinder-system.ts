@@ -27,7 +27,7 @@ import {
 import { ViewfinderTag } from '../app/tags';
 import { detection, type DetectionState, flowPhase } from '../app/state';
 import { layoutRoot } from '../app/layout';
-import { detectFace } from '../lib/vision/grid-detector';
+import { detectFace, type DetectPrior } from '../lib/vision/lattice-detector';
 import { COLOR_HEX } from '../app/text-panel';
 import { debugLog, debugStats } from '../app/debug';
 
@@ -35,8 +35,8 @@ const PANEL_W = 0.34;
 const PANEL_H = 0.255;
 const CANVAS_W = 384;
 const CANVAS_H = 288;
-const DETECT_W = 192;
-const DETECT_H = 144;
+const DETECT_W = 320;
+const DETECT_H = 240;
 const STABLE_SEC = 0.5;
 const DRAW_INTERVAL = 0.125; // 8Hz
 const DETECT_INTERVAL = 0.2; // 5Hz
@@ -361,15 +361,23 @@ export class ViewfinderFlowSystem extends createSystem({
     }
   }
 
+  private prior: DetectPrior | null = null;
+
   private runDetection(video: HTMLVideoElement): void {
     this.detectCount++;
     this.detectCtx.drawImage(video, 0, 0, DETECT_W, DETECT_H);
     const img = this.detectCtx.getImageData(0, 0, DETECT_W, DETECT_H);
-    const result = detectFace({
-      width: DETECT_W,
-      height: DETECT_H,
-      data: img.data,
-    });
+    const result = detectFace(
+      {
+        width: DETECT_W,
+        height: DETECT_H,
+        data: img.data,
+      },
+      this.prior,
+    );
+    this.prior = result.gridBox
+      ? { cx: result.gridBox.cx, cy: result.gridBox.cy, pitch: result.gridBox.pitch }
+      : null;
     this.lastResult = result;
 
     const sig = result.colors.map((c) => c ?? '?').join('');
@@ -419,29 +427,24 @@ export class ViewfinderFlowSystem extends createSystem({
     const det = this.lastResult;
     const box = det?.gridBox;
     if (box) {
-      const px = (x: number): number => (x / DETECT_W) * dw;
-      const py = (y: number): number => (y / DETECT_H) * dh;
-      const x0 = px(box.cx - box.w / 2);
-      const y0 = py(box.cy - box.h / 2);
-      const w = px(box.w) - px(0);
-      const h = py(box.h) - py(0);
+      const kx = dw / DETECT_W;
+      const ky = dh / DETECT_H;
       const stable = detection.peek().stable;
       ctx.save();
+      ctx.translate(box.cx * kx, box.cy * ky);
+      ctx.rotate(box.angle);
+      const w = box.w * kx;
+      const h = box.h * ky;
       ctx.strokeStyle = stable ? 'rgba(90, 240, 140, 0.95)' : 'rgba(255, 255, 255, 0.85)';
       ctx.lineWidth = stable ? 6 : 4;
       ctx.setLineDash(stable ? [] : [12, 8]);
-      ctx.strokeRect(x0, y0, w, h);
+      ctx.strokeRect(-w / 2, -h / 2, w, h);
       ctx.lineWidth = 2.5;
       for (let r = 0; r < 3; r++) {
         for (let c = 0; c < 3; c++) {
           const color = det?.colors[r * 3 + c];
           ctx.strokeStyle = color ? COLOR_HEX[color] : 'rgba(255,255,255,0.35)';
-          ctx.strokeRect(
-            x0 + (c * w) / 3 + 3,
-            y0 + (r * h) / 3 + 3,
-            w / 3 - 6,
-            h / 3 - 6,
-          );
+          ctx.strokeRect(-w / 2 + (c * w) / 3 + 3, -h / 2 + (r * h) / 3 + 3, w / 3 - 6, h / 3 - 6);
         }
       }
       ctx.restore();

@@ -36,7 +36,7 @@ import {
   facingAxisOf,
   standardFrameRotation,
 } from '../src/lib/cube/scan-path';
-import { detectFace } from '../src/lib/vision/grid-detector';
+import { detectFace } from '../src/lib/vision/lattice-detector';
 import { moveInstruction } from '../src/lib/follow/instructions';
 
 const require = createRequire(import.meta.url);
@@ -220,18 +220,26 @@ console.log('== 5. 校验器对损坏的检出 ==');
   check(!validateState(s3).ok, '单面贴纸整体旋转被检出（大概率非法）');
 }
 
-console.log('== 6. 合成图像检测 ==');
+console.log('== 6. 合成图像检测（点阵检测器）==');
 {
   const makeImage = (
     colors: string[],
-    opts: { tilt?: number; noise?: number; size?: number } = {},
+    opts: {
+      tilt?: number;
+      noise?: number;
+      size?: number;
+      clutter?: boolean;
+      finger?: boolean;
+      offX?: number;
+      offY?: number;
+    } = {},
   ): { pd: { width: number; height: number; data: Uint8ClampedArray }; expect: string[] } => {
     const W = 320;
     const H = 240;
     const data = new Uint8ClampedArray(W * H * 4);
     const box = opts.size ?? 150;
-    const cx = W / 2;
-    const cy = H / 2;
+    const cx = W / 2 + (opts.offX ?? 0);
+    const cy = H / 2 + (opts.offY ?? 0);
     const tilt = opts.tilt ?? 0;
     const noise = opts.noise ?? 0.06;
     const rgbOf: Record<string, [number, number, number]> = {
@@ -242,27 +250,57 @@ console.log('== 6. 合成图像检测 ==');
       g: [40, 190, 70],
       b: [35, 90, 220],
     };
+    // 杂色背景块（模拟家具/衣物，v1 方案的死穴）
+    const clutterRects: { x0: number; y0: number; x1: number; y1: number; c: [number, number, number] }[] = [];
+    if (opts.clutter) {
+      clutterRects.push(
+        { x0: 4, y0: 6, x1: 64, y1: 46, c: rgbOf.r },
+        { x0: W - 70, y0: 14, x1: W - 8, y1: 58, c: rgbOf.b },
+        { x0: 10, y0: H - 60, x1: 58, y1: H - 10, c: rgbOf.g },
+        { x0: W - 66, y0: H - 56, x1: W - 10, y1: H - 8, c: rgbOf.o },
+        { x0: 96, y0: 4, x1: 138, y1: 26, c: rgbOf.y },
+      );
+    }
     const cos = Math.cos(tilt);
     const sin = Math.sin(tilt);
     for (let y = 0; y < H; y++) {
       for (let x = 0; x < W; x++) {
+        const bi = (y * W + x) * 4;
+        let color: [number, number, number] = [70, 70, 75]; // 中性背景
+        let inCube = false;
         const dx = x - cx;
         const dy = y - cy;
         const u = dx * cos + dy * sin;
         const v = -dx * sin + dy * cos;
-        const bi = (y * W + x) * 4;
-        let color: [number, number, number] = [70, 70, 75]; // 背景
         if (Math.abs(u) <= box / 2 && Math.abs(v) <= box / 2) {
           const col = Math.min(2, Math.max(0, Math.floor((u + box / 2) / (box / 3))));
           const row = Math.min(2, Math.max(0, Math.floor((v + box / 2) / (box / 3))));
-          const key = colors[row * 3 + col];
-          const base = rgbOf[key];
+          const base = rgbOf[colors[row * 3 + col]];
           const j = 1 + (Math.random() - 0.5) * 2 * noise;
-          // 黑色网格缝隙
           const inGap =
             Math.abs(((u + box / 2) % (box / 3)) - box / 6) > box / 3 * 0.42 ||
             Math.abs(((v + box / 2) % (box / 3)) - box / 6) > box / 3 * 0.42;
           color = inGap ? [25, 25, 28] : [base[0] * j, base[1] * j, base[2] * j];
+          inCube = true;
+        }
+        if (!inCube) {
+          for (const r of clutterRects) {
+            if (x >= r.x0 && x <= r.x1 && y >= r.y0 && y <= r.y1) {
+              color = r.c;
+              break;
+            }
+          }
+        }
+        // 手指遮挡：竖条肤色带（覆盖一列贴纸左缘 ~35%）
+        if (opts.finger && !inCube) void 0;
+        if (opts.finger) {
+          const fx0 = cx - box / 2 - 12;
+          const fx1 = cx - box / 2 + box / 3 * 0.35;
+          const fy0 = cy - box / 2 - 16;
+          const fy1 = cy + box / 2 + 16;
+          if (x >= fx0 && x <= fx1 && y >= fy0 && y <= fy1) {
+            color = [208, 164, 126];
+          }
         }
         data[bi] = color[0];
         data[bi + 1] = color[1];
@@ -280,7 +318,25 @@ console.log('== 6. 合成图像检测 ==');
     g: 'green',
     b: 'blue',
   };
-  const cases: { name: string; colors: string[]; tilt?: number; size?: number }[] = [
+  const run = (name: string, r: ReturnType<typeof detectFace>, expect: string[]): void => {
+    const got = r.colors.map((x) => x ?? '?').join(',');
+    const want = expect.map((k) => letterOf[k]).join(',');
+    check(
+      r.ok && got === want,
+      `${name}: ${got === want ? '颜色全对' : `得到 ${got} 期望 ${want}`}`,
+    );
+  };
+  const cases: {
+    name: string;
+    colors: string[];
+    tilt?: number;
+    size?: number;
+    noise?: number;
+    clutter?: boolean;
+    finger?: boolean;
+    offX?: number;
+    offY?: number;
+  }[] = [
     {
       name: '标准打乱面（含红橙黄绿蓝白）',
       colors: ['r', 'w', 'g', 'y', 'o', 'b', 'w', 'g', 'r'],
@@ -292,18 +348,64 @@ console.log('== 6. 合成图像检测 ==');
       tilt: 0.14,
     },
     {
-      name: '较小魔方',
+      name: '手臂距离小尺寸（15% 画宽）',
       colors: ['o', 'b', 'w', 'g', 'r', 'y', 'b', 'w', 'g'],
-      size: 90,
+      size: 48,
+    },
+    {
+      name: '小尺寸 + 杂色背景（v1 死穴）',
+      colors: ['r', 'y', 'g', 'w', 'b', 'o', 'g', 'r', 'y'],
+      size: 60,
+      clutter: true,
+    },
+    {
+      name: '倾斜 15° + 杂色背景',
+      colors: ['b', 'g', 'y', 'o', 'w', 'r', 'y', 'b', 'g'],
+      tilt: 0.26,
+      size: 78,
+      clutter: true,
+    },
+    {
+      name: '手指遮挡左列边缘',
+      colors: ['w', 'r', 'b', 'g', 'y', 'o', 'r', 'g', 'w'],
+      size: 96,
+      finger: true,
+    },
+    {
+      name: '强噪声 12%',
+      colors: ['y', 'o', 'w', 'b', 'g', 'r', 'o', 'y', 'b'],
+      noise: 0.12,
+      size: 84,
+    },
+    {
+      name: '画面偏置（不在中心）',
+      colors: ['g', 'b', 'r', 'y', 'w', 'g', 'b', 'o', 'y'],
+      size: 72,
+      offX: -70,
+      offY: -46,
+      clutter: true,
     },
   ];
   for (const c of cases) {
-    const { pd, expect } = makeImage(c.colors, { tilt: c.tilt, size: c.size });
-    const det = detectFace(pd);
-    const got = det.colors.map((x) => x ?? '?').join(',');
-    const want = expect.map((k) => letterOf[k]).join(',');
-    check(det.ok && got === want, `${c.name}: ${got === want ? '颜色全对' : `得到 ${got} 期望 ${want}`}`);
+    const { pd, expect } = makeImage(c.colors, {
+      tilt: c.tilt,
+      size: c.size,
+      noise: c.noise,
+      clutter: c.clutter,
+      finger: c.finger,
+      offX: c.offX,
+      offY: c.offY,
+    });
+    run(c.name, detectFace(pd), expect);
   }
+  // 时序先验：同图二次调用应更快命中（冒烟）
+  const { pd, expect } = makeImage(['r', 'w', 'g', 'y', 'o', 'b', 'w', 'g', 'r'], {
+    size: 60,
+    clutter: true,
+  });
+  const first = detectFace(pd);
+  const second = detectFace(pd, first.gridBox ? { cx: first.gridBox.cx, cy: first.gridBox.cy, pitch: first.gridBox.pitch } : null);
+  run('时序先验复检', second, expect);
 }
 
 console.log('== 7. 指令方向几何验证 ==');
