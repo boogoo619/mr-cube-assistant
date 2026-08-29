@@ -356,7 +356,8 @@ class ScanFlow {
     this.busy = false;
     this.lastActionSig = null;
     debugLog('scan', `进入单面重扫：${faceLetter}面（${COLOR_TEXT[centerColor]}）`);
-    Sfx.play('error');
+    // 校验失败会随每次重扫反复触发：柔和提示，不刺耳
+    Sfx.play('error', 0.7);
     this.setPrompt(SCAN_PROMPTS.invalid(FACE_TEXT[faceLetter]));
     void cubeView.setOrientation(orient, true, 0.6);
   }

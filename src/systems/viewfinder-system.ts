@@ -354,7 +354,7 @@ export class ViewfinderFlowSystem extends createSystem({
           'det',
           `${det.stable ? 'STABLE' : det.ok ? 'ok' : r?.gridBox ? 'box' : 'none'} ` +
             `colors=${det.colors.map((c) => (c ? c[0] : '?')).join('')} ` +
-            `块=${r?.components ?? 0} 命中=${((r?.fillRatio ?? 0) * 9).toFixed(0)}/9 ` +
+            `块=${r?.componentsRaw ?? 0}→${r?.components ?? 0} 命中=${((r?.fillRatio ?? 0) * 9).toFixed(0)}/9 ` +
             `luma=${(r?.meanLuma ?? 0).toFixed(2)} cost=${this.detectMsEMA.toFixed(0)}ms`,
         );
       }

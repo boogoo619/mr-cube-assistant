@@ -16,7 +16,7 @@
  */
 
 import type { Color } from '../cube/model';
-import { COLOR_IDS, classifyPixel, grayWorldGains } from './color-classify';
+import { COLOR_IDS, classifyPixel, grayWorldGains, brightnessGain } from './color-classify';
 
 export interface PixelData {
   width: number;
@@ -41,8 +41,10 @@ export interface FaceDetection {
   colors: (Color | null)[];
   cellConfidence: number[];
   gridBox: GridBox | null;
-  /** 候选贴纸块数量（定位层健康度，供 HUD） */
+  /** 众数过滤后的候选贴纸块数量（定位层健康度，供 HUD） */
   components: number;
+  /** 过滤前的原始块数量（诊断面积众数过滤效果） */
+  componentsRaw: number;
   /** 点阵命中格数 / 9 */
   fillRatio: number;
   meanLuma: number;
@@ -65,6 +67,10 @@ const OWN_ASPECT_MAX = 0.65;
 const OWN_FILL_MIN = 0.35;
 const SEED_COUNT = 6;
 const PRIOR_SEED_COUNT = 3;
+const NEIGHBOR_HYPOTHESES = 6;
+/** 尺寸档入选条件与数量 */
+const AREA_BAND_MIN_COUNT = 5;
+const AREA_BAND_MAX = 4;
 const POOL_SIZE = 56;
 const NEAREST_DIST_MAX = 4.5; // × √seedArea
 const MATCH_RADIUS = 0.42; // × pitch
@@ -250,6 +256,67 @@ function canonicalizeLattice(l: Lattice): Lattice {
   return best;
 }
 
+/**
+ * 尺寸档分组 — 魔方签名是"若干枚同尺寸方块"。
+ * 把块按面积分档（档宽 √2，相邻档平滑），选"成员 ≥ AREA_BAND_MIN_COUNT"
+ * 且档内总面积最大的前几档。关键原则：**不丢弃任何块** —— 只保证
+ * 每个入选尺寸档的大块既是候选池成员又是种子。
+ * （教训：按"最密档过滤丢弃"会在杂物比贴纸更密集时反把贴纸扔掉。）
+ */
+interface SizeBand {
+  members: Component[]; // 档内按面积降序
+  totalArea: number;
+}
+
+function selectSizeBands(comps: Component[]): SizeBand[] {
+  const bins = new Map<number, Component[]>();
+  for (const c of comps) {
+    const k = Math.floor(Math.log2(c.area) * 2);
+    let arr = bins.get(k);
+    if (!arr) {
+      arr = [];
+      bins.set(k, arr);
+    }
+    arr.push(c);
+  }
+  const bands: SizeBand[] = [];
+  const seen = new Set<number>();
+  for (const k of bins.keys()) {
+    if (seen.has(k)) continue;
+    const smooth = [
+      ...(bins.get(k - 1) ?? []),
+      ...(bins.get(k) ?? []),
+      ...(bins.get(k + 1) ?? []),
+    ];
+    if (smooth.length < AREA_BAND_MIN_COUNT) continue;
+    // 相邻档会被重复计入，标记后跳过
+    seen.add(k);
+    seen.add(k - 1);
+    seen.add(k + 1);
+    const members = smooth.slice().sort((a, b) => b.area - a.area);
+    bands.push({
+      members,
+      totalArea: members.reduce((a, c) => a + c.area, 0),
+    });
+  }
+  bands.sort((a, b) => b.totalArea - a.totalArea);
+  return bands.slice(0, AREA_BAND_MAX);
+}
+
+/** 廉价预检：某点附近是否有面积相仿的块（过滤垃圾假设，避免整套匹配） */
+function hasComponentNear(
+  comps: Component[],
+  p: Vec2,
+  tol: number,
+  refArea: number,
+): boolean {
+  for (const c of comps) {
+    if (c.area < AREA_MATCH_LO * refArea || c.area > AREA_MATCH_HI * refArea) continue;
+    if (Math.hypot(c.cx - p.x, c.cy - p.y) < tol) return true;
+  }
+  return false;
+}
+
 /** 9 格贪心匹配：每格找距离最近且面积相仿的候选块（每块只用一次） */
 function matchLattice(
   l: Lattice,
@@ -364,7 +431,9 @@ export function detectFace(pd: PixelData, prior?: DetectPrior | null): FaceDetec
     sumG += data[i * 4 + 1];
     sumB += data[i * 4 + 2];
   }
+  // 灰世界修色偏；亮度增益只传给分类器作用于彩色暗部下限
   const [gr, gg, gb] = grayWorldGains(sumR, sumG, sumB, n);
+  const vb = brightnessGain(sumR, sumG, sumB, n);
 
   // 第二遍：归一化后分类
   const cls = new Int8Array(n).fill(-1);
@@ -374,6 +443,7 @@ export function detectFace(pd: PixelData, prior?: DetectPrior | null): FaceDetec
       data[i * 4] * gr,
       data[i * 4 + 1] * gg,
       data[i * 4 + 2] * gb,
+      vb,
     );
     if (c) {
       cls[i] = COLOR_IDS.indexOf(c);
@@ -387,6 +457,7 @@ export function detectFace(pd: PixelData, prior?: DetectPrior | null): FaceDetec
     cellConfidence: Array(9).fill(0),
     gridBox: null,
     components: 0,
+    componentsRaw: 0,
     fillRatio: 0,
     meanLuma: 0,
     coloredRatio: colored / n,
@@ -407,15 +478,38 @@ export function detectFace(pd: PixelData, prior?: DetectPrior | null): FaceDetec
     if (c.area / (w * h) < OWN_FILL_MIN) continue;
     comps.push(c);
   }
-  empty.components = comps.length;
-  if (comps.length < MIN_MATCHES) return empty;
+  if (comps.length < MIN_MATCHES) {
+    empty.components = comps.length;
+    empty.componentsRaw = comps.length;
+    return empty;
+  }
   comps.sort((a, b) => b.area - a.area);
 
-  // 种子混合策略：面积最大若干 + （若有先验）先验附近若干。
-  // 纯先验选种在翻面等大动作后会指向背景块，导致第二面识别不出 ——
-  // 面积种子保证全局兜底，先验种子只做跟踪加速。
-  const pool = comps.slice(0, POOL_SIZE);
-  const seeds: Component[] = pool.slice(0, SEED_COUNT);
+  // 真机背景杂物会产生 100~200 个"像方块"的块，若候选池只取
+  // 面积最大的几十个，贴纸可能根本进不了池（格恒为 0 的根因）。
+  // 策略：按尺寸档分组（魔方签名 = 同尺寸团体），每个入选档的
+  // 大块强制进入候选池并贡献种子；全场最大块兜底；先验种子跟踪加速。
+  const rawComponents = comps.length;
+  const bands = selectSizeBands(comps);
+  const poolSet = new Set<Component>(comps.slice(0, 10));
+  for (const band of bands) {
+    for (const c of band.members.slice(0, 10)) poolSet.add(c);
+  }
+  const pool = [...poolSet].sort((a, b) => b.area - a.area).slice(0, POOL_SIZE);
+  empty.components = pool.length;
+  empty.componentsRaw = rawComponents;
+
+  const seeds: Component[] = [];
+  for (const c of comps.slice(0, 2)) {
+    if (!seeds.includes(c)) seeds.push(c);
+  }
+  for (const band of bands) {
+    // 每档前 3 名都做种子：档内最大块可能是混进来的大杂物，
+    // 只给档主一次机会会让整档的贴纸全部错过种子位
+    for (const c of band.members.slice(0, 3)) {
+      if (!seeds.includes(c)) seeds.push(c);
+    }
+  }
   if (prior) {
     const byPrior = pool
       .filter((c) => !seeds.includes(c))
@@ -432,53 +526,57 @@ export function detectFace(pd: PixelData, prior?: DetectPrior | null): FaceDetec
   let best: { lattice: Lattice; matches: Match[]; score: number } | null = null;
 
   for (const seed of seeds) {
-    // 最近邻估计轴向与格距
-    let nearest: Component | null = null;
-    let nearestDist = Infinity;
+    // 多邻居假设：不再只信"最近的一个邻居"定轴向与格距 ——
+    // 杂物残留时最近的常是背景块，轴向猜错则该种子全废。
+    // 取最近的 NEIGHBOR_HYPOTHESES 个邻居逐个试探（近者优先）。
     const distMax = NEAREST_DIST_MAX * Math.sqrt(seed.area);
-    for (const c of pool) {
-      if (c === seed) continue;
-      const d = Math.hypot(c.cx - seed.cx, c.cy - seed.cy);
-      if (d > 1 && d < nearestDist && d < distMax) {
-        nearestDist = d;
-        nearest = c;
-      }
-    }
-    if (!nearest) continue;
-    const pitch0 = nearestDist;
-    if (pitch0 < PITCH_MIN) continue;
-    const ax = (nearest.cx - seed.cx) / pitch0;
-    const ay = (nearest.cy - seed.cy) / pitch0;
-    for (const sign of [1, -1]) {
-      const bx = -ay * sign;
-      const by = ax * sign;
-      for (let ox = -1; ox <= 1; ox++) {
-        for (let oy = -1; oy <= 1; oy++) {
-          const l0: Lattice = {
-            ox: seed.cx - ox * pitch0 * ax - oy * pitch0 * bx,
-            oy: seed.cy - oy * pitch0 * ay - oy * pitch0 * by,
-            ux: pitch0 * ax,
-            uy: pitch0 * ay,
-            vx: pitch0 * bx,
-            vy: pitch0 * by,
-          };
-          const m0 = matchLattice(l0, pool, seed.area, matches);
-          const centerHit = matches.some((m) => m.i === 1 && m.j === 1);
-          if (m0 < MIN_MATCHES || !centerHit) continue;
-          const refined = refitLattice(matches, l0);
-          const latti = refined ?? l0;
-          const finalMatches: Match[] = [];
-          const m1 = matchLattice(latti, pool, seed.area, finalMatches);
-          if (m1 < MIN_MATCHES || !finalMatches.some((m) => m.i === 1 && m.j === 1)) continue;
-          // 评分：命中数 × 面积一致性
-          const areas = finalMatches.map((m) => m.comp.area);
-          const meanArea = areas.reduce((a, b) => a + b, 0) / areas.length;
-          const varArea =
-            areas.reduce((a, b) => a + (b - meanArea) ** 2, 0) / areas.length;
-          const consistency = varArea > 0 ? meanArea / Math.sqrt(varArea) : 10;
-          const score = m1 * 10 + Math.min(consistency, 10);
-          if (!best || score > best.score) {
-            best = { lattice: latti, matches: finalMatches.slice(), score };
+    const neighbors = pool
+      .filter((c) => c !== seed)
+      .map((c) => ({ c, d: Math.hypot(c.cx - seed.cx, c.cy - seed.cy) }))
+      .filter((e) => e.d > PITCH_MIN && e.d < distMax)
+      .sort((a, b) => a.d - b.d)
+      .slice(0, NEIGHBOR_HYPOTHESES);
+
+    for (const nb of neighbors) {
+      const pitch0 = nb.d;
+      const ax = (nb.c.cx - seed.cx) / pitch0;
+      const ay = (nb.c.cy - seed.cy) / pitch0;
+      for (const sign of [1, -1]) {
+        const bx = -ay * sign;
+        const by = ax * sign;
+        for (let ox = -1; ox <= 1; ox++) {
+          for (let oy = -1; oy <= 1; oy++) {
+            const l0: Lattice = {
+              ox: seed.cx - ox * pitch0 * ax - oy * pitch0 * bx,
+              oy: seed.cy - oy * pitch0 * ay - oy * pitch0 * by,
+              ux: pitch0 * ax,
+              uy: pitch0 * ay,
+              vx: pitch0 * bx,
+              vy: pitch0 * by,
+            };
+            // 廉价预检：中心格附近必须有面积相仿的块，绝大多数
+            // 垃圾假设在此出局，不做整套 9 格匹配
+            if (!hasComponentNear(pool, cellCenter(l0, 1, 1), MATCH_RADIUS * pitch0, seed.area)) {
+              continue;
+            }
+            const m0 = matchLattice(l0, pool, seed.area, matches);
+            const centerHit = matches.some((m) => m.i === 1 && m.j === 1);
+            if (m0 < MIN_MATCHES || !centerHit) continue;
+            const refined = refitLattice(matches, l0);
+            const latti = refined ?? l0;
+            const finalMatches: Match[] = [];
+            const m1 = matchLattice(latti, pool, seed.area, finalMatches);
+            if (m1 < MIN_MATCHES || !finalMatches.some((m) => m.i === 1 && m.j === 1)) continue;
+            // 评分：命中数 × 面积一致性
+            const areas = finalMatches.map((m) => m.comp.area);
+            const meanArea = areas.reduce((a, b) => a + b, 0) / areas.length;
+            const varArea =
+              areas.reduce((a, b) => a + (b - meanArea) ** 2, 0) / areas.length;
+            const consistency = varArea > 0 ? meanArea / Math.sqrt(varArea) : 10;
+            const score = m1 * 10 + Math.min(consistency, 10);
+            if (!best || score > best.score) {
+              best = { lattice: latti, matches: finalMatches.slice(), score };
+            }
           }
         }
       }
@@ -553,7 +651,8 @@ export function detectFace(pd: PixelData, prior?: DetectPrior | null): FaceDetec
     colors,
     cellConfidence,
     gridBox,
-    components: comps.length,
+    components: pool.length,
+    componentsRaw: rawComponents,
     fillRatio: best.matches.length / 9,
     meanLuma,
     coloredRatio: colored / n,

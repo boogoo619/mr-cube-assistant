@@ -249,6 +249,8 @@ console.log('== 6. 合成图像检测（点阵检测器）==');
       offX?: number;
       offY?: number;
       cast?: [number, number, number];
+      junk?: boolean;
+      dim?: number;
     } = {},
   ): { pd: { width: number; height: number; data: Uint8ClampedArray }; expect: string[] } => {
     const W = 320;
@@ -319,10 +321,38 @@ console.log('== 6. 合成图像检测（点阵检测器）==');
             color = [208, 164, 126];
           }
         }
+        let junkColor: [number, number, number] | null = null;
+        if (opts.junk && !inCube) {
+          // 确定性伪随机杂物块（网格化摆放，尺寸随机，含比贴纸更大的）
+          const jx = Math.floor(x / 24);
+          const jy = Math.floor(y / 24);
+          const h1 = (jx * 73856093) ^ (jy * 19349663);
+          const active = ((h1 >>> 3) % 100) < 34;
+          const w = ((h1 >>> 7) % 18) + 4;
+          const hh = ((h1 >>> 11) % 18) + 4;
+          const lx = (jx * 24) + ((h1 >>> 13) % (24 - 4));
+          const ly = (jy * 24) + ((h1 >>> 17) % (24 - 4));
+          const palette: [number, number, number][] = [
+            [200, 30, 40], [35, 90, 220], [40, 190, 70], [245, 130, 30],
+            [240, 220, 60], [180, 60, 90], [90, 60, 160], [230, 230, 235],
+          ];
+          if (active && x >= lx && x < lx + w && y >= ly && y < ly + hh) {
+            junkColor = palette[(h1 >>> 19) % palette.length];
+          }
+        }
+        let rr = junkColor ? junkColor[0] : color[0];
+        let gg2 = junkColor ? junkColor[1] : color[1];
+        let bb = junkColor ? junkColor[2] : color[2];
         const cast = opts.cast;
-        data[bi] = cast ? color[0] * cast[0] : color[0];
-        data[bi + 1] = cast ? color[1] * cast[1] : color[1];
-        data[bi + 2] = cast ? color[2] * cast[2] : color[2];
+        if (cast) {
+          rr *= cast[0];
+          gg2 *= cast[1];
+          bb *= cast[2];
+        }
+        const dim = opts.dim ?? 1;
+        data[bi] = rr * dim;
+        data[bi + 1] = gg2 * dim;
+        data[bi + 2] = bb * dim;
         data[bi + 3] = 255;
       }
     }
@@ -355,6 +385,8 @@ console.log('== 6. 合成图像检测（点阵检测器）==');
     offX?: number;
     offY?: number;
     cast?: [number, number, number];
+    junk?: boolean;
+    dim?: number;
   }[] = [
     {
       name: '标准打乱面（含红橙黄绿蓝白）',
@@ -418,6 +450,33 @@ console.log('== 6. 合成图像检测（点阵检测器）==');
       cast: [0.75, 1.0, 1.3],
       clutter: true,
     },
+    {
+      name: '重度杂物背景（模拟真机 块100+，本轮核心用例）',
+      colors: ['r', 'w', 'g', 'y', 'o', 'b', 'w', 'g', 'r'],
+      size: 78,
+      junk: true,
+    },
+    {
+      name: '重度杂物 + 小尺寸 + 倾斜',
+      colors: ['g', 'y', 'r', 'b', 'w', 'o', 'y', 'r', 'g'],
+      size: 62,
+      junk: true,
+      tilt: 0.2,
+    },
+    {
+      name: '白面 + 自动曝光压暗 0.55（AE 场景）',
+      colors: ['w', 'y', 'w', 'w', 'w', 'y', 'w', 'w', 'w'],
+      size: 96,
+      dim: 0.55,
+    },
+    {
+      name: '杂物 + 压暗 + 暖色偏（复合恶劣）',
+      colors: ['o', 'w', 'b', 'g', 'y', 'r', 'b', 'w', 'g'],
+      size: 84,
+      junk: true,
+      dim: 0.6,
+      cast: [1.2, 1.0, 0.8],
+    },
   ];
   for (const c of cases) {
     const { pd, expect } = makeImage(c.colors, {
@@ -429,6 +488,8 @@ console.log('== 6. 合成图像检测（点阵检测器）==');
       offX: c.offX,
       offY: c.offY,
       cast: c.cast,
+      junk: c.junk,
+      dim: c.dim,
     });
     run(c.name, detectFace(pd), expect);
   }
