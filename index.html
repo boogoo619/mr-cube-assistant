@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no" />
+    <link rel="icon" href="data:," />
+    <title>魔方助手 · MR 跟随解题</title>
+    <style>
+      :root {
+        color-scheme: dark;
+      }
+      body {
+        margin: 0;
+        font-family: 'PingFang SC', 'Noto Sans SC', 'Microsoft YaHei', system-ui, sans-serif;
+        background: #0a0c10;
+        color: #eef2f8;
+      }
+      #scene-container {
+        position: fixed;
+        inset: 0;
+      }
+      #gate {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 18px;
+        background: radial-gradient(circle at 50% 35%, #17202e 0%, #0a0c10 70%);
+        z-index: 10;
+        text-align: center;
+        padding: 24px;
+      }
+      #gate h1 {
+        font-size: 44px;
+        margin: 0;
+        letter-spacing: 2px;
+      }
+      #gate p {
+        margin: 0;
+        max-width: 560px;
+        line-height: 1.7;
+        color: rgba(220, 228, 240, 0.72);
+      }
+      #gate-status {
+        font-size: 15px;
+        font-weight: 500;
+        color: rgba(160, 220, 190, 0.95);
+        min-height: 22px;
+      }
+      #gate button {
+        font: inherit;
+        font-size: 18px;
+        font-weight: 600;
+        padding: 14px 34px;
+        border-radius: 14px;
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        background: #232b3a;
+        color: #eef2f8;
+        cursor: pointer;
+        transition: transform 0.12s ease, background 0.12s ease;
+      }
+      #gate button:hover {
+        background: #2e3950;
+        transform: translateY(-1px);
+      }
+      #gate button:disabled {
+        opacity: 0.5;
+        cursor: wait;
+      }
+      #gate-enter,
+      #gate-swap {
+        display: none;
+      }
+      #gate .row {
+        display: flex;
+        gap: 14px;
+        align-items: center;
+      }
+      #gate small {
+        color: rgba(200, 208, 222, 0.45);
+      }
+    </style>
+  </head>
+  <body>
+    <div id="scene-container"></div>
+    <div id="gate">
+      <h1>🧩 魔方助手</h1>
+      <p>
+        戴上头显，扫描你手中的三阶魔方，跟着悬浮在面前的镜像魔方一步步复原。
+        全程不需要任何公式记忆 —— 照着做就够了。
+      </p>
+      <div id="gate-status">开始前请允许相机权限（用于扫描魔方）</div>
+      <div class="row">
+        <button id="gate-start">允许相机并准备</button>
+        <button id="gate-swap">换一个相机</button>
+      </div>
+      <button id="gate-enter">进入 MR</button>
+      <small>建议在 Meta Quest 浏览器中打开 · 需要相机权限</small>
+    </div>
+    <script type="module" src="/src/index.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,43 @@
+{
+  "version": "iwsdk.scene.v1",
+  "units": "meters",
+  "components": {
+    "com.iwsdk.components.IBLGradient": {
+      "sky": [0.6902, 0.749, 0.7843, 1],
+      "equator": [0.6584, 0.7084, 0.7913, 1],
+      "ground": [0.807, 0.7758, 0.7454, 1],
+      "intensity": 1
+    }
+  },
+  "resources": {},
+  "nodes": [
+    {
+      "id": "ambient",
+      "name": "Ambient Light",
+      "transform": {
+        "position": [0, 2, 0]
+      },
+      "components": {
+        "com.iwsdk.components.HemisphereLight": {
+          "skyColor": [1, 1, 1, 1],
+          "groundColor": [0.55, 0.55, 0.6, 1],
+          "intensity": 1.1
+        }
+      }
+    },
+    {
+      "id": "key-light",
+      "name": "Key Light",
+      "transform": {
+        "position": [0.6, 2.6, 0.9],
+        "rotationDeg": [-41, 203, 0]
+      },
+      "components": {
+        "com.iwsdk.components.DirectionalLight": {
+          "color": [1, 1, 1, 1],
+          "intensity": 1.4
+        }
+      }
+    }
+  ]
+}

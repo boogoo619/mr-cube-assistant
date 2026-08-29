@@ -1,0 +1,346 @@
+/**
+ * 纯逻辑交叉验证（node 运行；用 esbuild 打包后执行）：
+ *   1. 旋转群 / 置换表自洽
+ *   2. 转动表与 cubejs 官方实现逐面贴互证
+ *   3. 扫描路径 / 采集映射 / 基准朝向推导闭环
+ *   4. 校验器对各种损坏的检出率
+ *   5. 检测器在合成图像上的表现（含红橙区分、小倾角）
+ *   6. 指令方向的几何验证（U左 D右 R上 L下）
+ */
+
+import { createRequire } from 'node:module';
+import {
+  applyMoveToState,
+  applyRotationToState,
+  cloneState,
+  composeRotations,
+  conjugateMoves,
+  countBackMoves,
+  invertRotation,
+  isSolved,
+  moveSequenceToState,
+  moveToString,
+  parseMoveString,
+  randomScramble,
+  rotateVec,
+  solvedState,
+  toKociembaString,
+  validateState,
+  STICKER_SLOTS,
+  FACE_FRAME,
+  slotIndexOf,
+} from '../src/lib/cube/model';
+import {
+  SCAN_ORIENTATIONS,
+  captureMappingOf,
+  facingAxisOf,
+  standardFrameRotation,
+} from '../src/lib/cube/scan-path';
+import { detectFace } from '../src/lib/vision/grid-detector';
+import { moveInstruction } from '../src/lib/follow/instructions';
+
+const require = createRequire(import.meta.url);
+const Cube = require('cubejs');
+
+let failures = 0;
+const check = (cond: boolean, label: string) => {
+  if (cond) {
+    console.log(`  ✓ ${label}`);
+  } else {
+    failures++;
+    console.error(`  ✗ ${label}`);
+  }
+};
+
+console.log('== 1. 旋转群 ==');
+{
+  check(SCAN_ORIENTATIONS.length === 6, '扫描路径 6 步');
+  const expectedFacing = [
+    [0, 0, 1],
+    [0, 1, 0],
+    [0, 0, -1],
+    [0, -1, 0],
+    [-1, 0, 0],
+    [1, 0, 0],
+  ];
+  for (let i = 0; i < 6; i++) {
+    const f = facingAxisOf(SCAN_ORIENTATIONS[i]);
+    check(
+      f[0] === expectedFacing[i][0] &&
+        f[1] === expectedFacing[i][1] &&
+        f[2] === expectedFacing[i][2],
+      `步骤 ${i} 朝向用户的面 = [${expectedFacing[i]}]`,
+    );
+  }
+  for (let r = 0; r < 24; r++) {
+    if (composeRotations(r, invertRotation(r)) !== 0) {
+      check(false, `旋转 ${r} 逆不成立`);
+      break;
+    }
+  }
+  check(true, '24 个旋转的逆自洽');
+}
+
+console.log('== 2. 转动表与 cubejs 互证（随机打乱 × 30）==');
+{
+  let rngState = 42;
+  const rng = () => {
+    rngState = (rngState * 1103515245 + 12345) % 2147483648;
+    return rngState / 2147483648;
+  };
+  let allOk = true;
+  for (let trial = 0; trial < 30; trial++) {
+    const scramble = randomScramble(20, rng);
+    const mine = moveSequenceToState(solvedState(), scramble);
+    const theirs = new Cube().move(moveToString(scramble)).asString();
+    if (toKociembaString(mine) !== theirs) {
+      allOk = false;
+      console.error(`    trial ${trial}: ${moveToString(scramble)}`);
+      console.error(`    mine   ${toKociembaString(mine)}`);
+      console.error(`    theirs ${theirs}`);
+      break;
+    }
+    if (!validateState(mine).ok) {
+      allOk = false;
+      console.error(`    trial ${trial}: valid state rejected by validator`);
+      break;
+    }
+  }
+  check(allOk, '30 次随机打乱：面贴串与 cubejs 完全一致且校验通过');
+}
+
+console.log('== 3. 求解闭环（含 24 朝向择优，× 8）==');
+{
+  Cube.initSolver();
+  let solved = 0;
+  let maxLen = 0;
+  let maxBack = 0;
+  for (let trial = 0; trial < 8; trial++) {
+    const scramble = randomScramble(25);
+    const state = moveSequenceToState(solvedState(), scramble);
+    // 手写择优（与 solver-core 相同逻辑）
+    let best: { moves: ReturnType<typeof parseMoveString>; back: number } | null = null;
+    for (let rho = 0; rho < 24; rho++) {
+      const rotated = applyRotationToState(state, rho);
+      const sol = Cube.fromString(toKociembaString(rotated)).solve(22);
+      const moves = conjugateMoves(parseMoveString(sol), rho);
+      const checkState = cloneState(state);
+      for (const m of moves) applyMoveToState(checkState, m);
+      if (!isSolved(checkState)) {
+        check(false, `trial ${trial} rho ${rho}: 共轭解不复原！`);
+        break;
+      }
+      const back = countBackMoves(moves);
+      if (!best || back < best.back || (back === best.back && moves.length < best.moves.length)) {
+        best = { moves, back };
+      }
+    }
+    if (!best) break;
+    const finalState = moveSequenceToState(state, best.moves);
+    if (isSolved(finalState)) {
+      solved++;
+      maxLen = Math.max(maxLen, best.moves.length);
+      maxBack = Math.max(maxBack, best.back);
+    }
+  }
+  check(solved === 8, `8/8 随机状态解后复原（最长 ${maxLen} 步）`);
+  console.log(`    最优解 B 面步数峰值: ${maxBack}（设计目标：压到最少）`);
+}
+
+console.log('== 4. 扫描闭环模拟（随机起始持法 × 20）==');
+{
+  let rngState = 7;
+  const rng = () => {
+    rngState = (rngState * 1103515245 + 12345) % 2147483648;
+    return rngState / 2147483648;
+  };
+  let okCount = 0;
+  for (let trial = 0; trial < 20; trial++) {
+    // 真实状态（标准坐标系）
+    const trueState = moveSequenceToState(solvedState(), randomScramble(20, rng));
+    // 用户起始持法 q0（首面任意）：应用坐标系里的状态 = 真实状态随持法换位
+    const q0 = Math.floor(rng() * 24);
+    const appState = applyRotationToState(trueState, q0);
+    // 逐面采集：朝向 o 时用户朝向相机的面在应用坐标系里就是 facingAxisOf(o)
+    const collected = new Array(54).fill(null);
+    for (const o of SCAN_ORIENTATIONS) {
+      const mapping = captureMappingOf(o);
+      const n = mapping.faceNormal;
+      for (let i = 0; i < 9; i++) {
+        collected[mapping.slotIndices[i]] = appState[
+          slotIndexOf(STICKER_SLOTS[mapping.slotIndices[i]].pos, n)
+        ]!;
+      }
+    }
+    // 基准朝向推导 + 转回标准系
+    const rg = standardFrameRotation(collected);
+    if (rg === undefined) {
+      check(false, `trial ${trial}: 标准朝向推导失败`);
+      continue;
+    }
+    const standard = applyRotationToState(collected, rg);
+    let same = true;
+    for (let i = 0; i < 54; i++) {
+      if (standard[i] !== trueState[i]) {
+        same = false;
+        break;
+      }
+    }
+    if (same && validateState(standard).ok) okCount++;
+    else check(false, `trial ${trial}: 标准系状态与真实不一致`);
+  }
+  check(okCount === 20, '20/20 随机持法扫描闭环还原出真实状态');
+}
+
+console.log('== 5. 校验器对损坏的检出 ==');
+{
+  const state = moveSequenceToState(solvedState(), randomScramble(20));
+  check(validateState(state).ok, '打乱状态通过校验');
+  // 单贴纸换色 → 颜色计数破坏
+  const s1 = cloneState(state);
+  s1[0] = s1[0] === 'white' ? 'yellow' : 'white';
+  check(!validateState(s1).ok, '单贴纸换色被检出');
+  // 交换两枚角贴纸 → 块组合破坏
+  const s2 = cloneState(state);
+  const a = s2[0];
+  s2[0] = s2[2];
+  s2[2] = a;
+  check(!validateState(s2).ok, '交换角贴纸被检出');
+  // 整面旋转 90°（贴纸排布歪）→ 大概率非法
+  const s3 = cloneState(state);
+  const faceSlots = STICKER_SLOTS.filter((s) => s.face === 'U').map((s) => s.index);
+  const rotatedFace = [
+    faceSlots[6], faceSlots[3], faceSlots[0],
+    faceSlots[7], faceSlots[4], faceSlots[1],
+    faceSlots[8], faceSlots[5], faceSlots[2],
+  ];
+  rotatedFace.forEach((target, i) => {
+    s3[target] = state[faceSlots[i]];
+  });
+  check(!validateState(s3).ok, '单面贴纸整体旋转被检出（大概率非法）');
+}
+
+console.log('== 6. 合成图像检测 ==');
+{
+  const makeImage = (
+    colors: string[],
+    opts: { tilt?: number; noise?: number; size?: number } = {},
+  ): { pd: { width: number; height: number; data: Uint8ClampedArray }; expect: string[] } => {
+    const W = 320;
+    const H = 240;
+    const data = new Uint8ClampedArray(W * H * 4);
+    const box = opts.size ?? 150;
+    const cx = W / 2;
+    const cy = H / 2;
+    const tilt = opts.tilt ?? 0;
+    const noise = opts.noise ?? 0.06;
+    const rgbOf: Record<string, [number, number, number]> = {
+      w: [235, 240, 245],
+      r: [200, 30, 40],
+      o: [245, 130, 30],
+      y: [240, 220, 60],
+      g: [40, 190, 70],
+      b: [35, 90, 220],
+    };
+    const cos = Math.cos(tilt);
+    const sin = Math.sin(tilt);
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const dx = x - cx;
+        const dy = y - cy;
+        const u = dx * cos + dy * sin;
+        const v = -dx * sin + dy * cos;
+        const bi = (y * W + x) * 4;
+        let color: [number, number, number] = [70, 70, 75]; // 背景
+        if (Math.abs(u) <= box / 2 && Math.abs(v) <= box / 2) {
+          const col = Math.min(2, Math.max(0, Math.floor((u + box / 2) / (box / 3))));
+          const row = Math.min(2, Math.max(0, Math.floor((v + box / 2) / (box / 3))));
+          const key = colors[row * 3 + col];
+          const base = rgbOf[key];
+          const j = 1 + (Math.random() - 0.5) * 2 * noise;
+          // 黑色网格缝隙
+          const inGap =
+            Math.abs(((u + box / 2) % (box / 3)) - box / 6) > box / 3 * 0.42 ||
+            Math.abs(((v + box / 2) % (box / 3)) - box / 6) > box / 3 * 0.42;
+          color = inGap ? [25, 25, 28] : [base[0] * j, base[1] * j, base[2] * j];
+        }
+        data[bi] = color[0];
+        data[bi + 1] = color[1];
+        data[bi + 2] = color[2];
+        data[bi + 3] = 255;
+      }
+    }
+    return { pd: { width: W, height: H, data }, expect: colors };
+  };
+  const letterOf: Record<string, string> = {
+    w: 'white',
+    r: 'red',
+    o: 'orange',
+    y: 'yellow',
+    g: 'green',
+    b: 'blue',
+  };
+  const cases: { name: string; colors: string[]; tilt?: number; size?: number }[] = [
+    {
+      name: '标准打乱面（含红橙黄绿蓝白）',
+      colors: ['r', 'w', 'g', 'y', 'o', 'b', 'w', 'g', 'r'],
+    },
+    { name: '全白面', colors: ['w', 'w', 'w', 'w', 'w', 'w', 'w', 'w', 'w'] },
+    {
+      name: '倾斜 8°',
+      colors: ['g', 'y', 'b', 'r', 'g', 'o', 'w', 'y', 'r'],
+      tilt: 0.14,
+    },
+    {
+      name: '较小魔方',
+      colors: ['o', 'b', 'w', 'g', 'r', 'y', 'b', 'w', 'g'],
+      size: 90,
+    },
+  ];
+  for (const c of cases) {
+    const { pd, expect } = makeImage(c.colors, { tilt: c.tilt, size: c.size });
+    const det = detectFace(pd);
+    const got = det.colors.map((x) => x ?? '?').join(',');
+    const want = expect.map((k) => letterOf[k]).join(',');
+    check(det.ok && got === want, `${c.name}: ${got === want ? '颜色全对' : `得到 ${got} 期望 ${want}`}`);
+  }
+}
+
+console.log('== 7. 指令方向几何验证 ==');
+{
+  // F 面顶行/底行/左列/右列贴纸在各转动后的去向
+  const fTop = STICKER_SLOTS.find((s) => s.face === 'F' && s.row === 0 && s.col === 1)!;
+  const fBottom = STICKER_SLOTS.find((s) => s.face === 'F' && s.row === 2 && s.col === 1)!;
+  const fLeft = STICKER_SLOTS.find((s) => s.face === 'F' && s.row === 1 && s.col === 0)!;
+  const fRight = STICKER_SLOTS.find((s) => s.face === 'F' && s.row === 1 && s.col === 2)!;
+  const where = (slotIdx: number, move: { face: 'U' | 'D' | 'L' | 'R'; turns: 1 }) => {
+    const state = solvedState();
+    const color = state[slotIdx];
+    const after = cloneState(state);
+    applyMoveToState(after, move);
+    return STICKER_SLOTS[after.findIndex((c, i) => c === color && STICKER_SLOTS[i].normal === FACE_FRAME[move.face === 'U' ? 'L' : move.face === 'D' ? 'R' : move.face === 'R' ? 'U' : 'D'].n)]?.normal;
+  };
+  check(
+    where(fTop.index, { face: 'U', turns: 1 }) === FACE_FRAME.L.n,
+    'U 顺 → F 顶行去 L（"向左转"正确）',
+  );
+  check(
+    where(fBottom.index, { face: 'D', turns: 1 }) === FACE_FRAME.R.n,
+    'D 顺 → F 底行去 R（"向右转"正确）',
+  );
+  check(
+    where(fRight.index, { face: 'R', turns: 1 }) === FACE_FRAME.U.n,
+    'R 顺 → F 右列去 U（"向上转"正确）',
+  );
+  check(
+    where(fLeft.index, { face: 'L', turns: 1 }) === FACE_FRAME.D.n,
+    'L 顺 → F 左列去 D（"向下转"正确）',
+  );
+  check(
+    moveInstruction({ face: 'R', turns: 1 }).includes('向上'),
+    'R 指令文案为"向上转"',
+  );
+}
+
+console.log(failures === 0 ? '\n全部通过 ✅' : `\n${failures} 项失败 ❌`);
+process.exit(failures === 0 ? 0 : 1);
