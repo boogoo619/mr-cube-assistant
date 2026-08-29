@@ -36,7 +36,7 @@ import {
   facingAxisOf,
   standardFrameRotation,
 } from '../src/lib/cube/scan-path';
-import { detectFace } from '../src/lib/vision/lattice-detector';
+import { debugFacePipeline, detectFace } from '../src/lib/vision/lattice-detector';
 import { moveInstruction } from '../src/lib/follow/instructions';
 
 const require = createRequire(import.meta.url);
@@ -252,6 +252,7 @@ console.log('== 6. 合成图像检测（点阵检测器）==');
       junk?: boolean;
       dim?: number;
       bgNoise?: number;
+      sparse?: boolean;
     } = {},
   ): { pd: { width: number; height: number; data: Uint8ClampedArray }; expect: string[] } => {
     const W = 320;
@@ -327,6 +328,26 @@ console.log('== 6. 合成图像检测（点阵检测器）==');
           }
         }
         let junkColor: [number, number, number] | null = null;
+        if (opts.sparse && !inCube) {
+          // 稀疏大块陷阱：若干中等偏大的彩色块散布远处（真机上它们会
+          // 拼出"铺满屏幕的巨无霸假格子"，靠占格率门槛出局）
+          const blobs = [
+            { x: 24, y: 30, s: 26, c: rgbOf.r },
+            { x: 288, y: 44, s: 24, c: rgbOf.b },
+            { x: 40, y: 196, s: 25, c: rgbOf.g },
+            { x: 276, y: 188, s: 27, c: rgbOf.o },
+            { x: 160, y: 18, s: 23, c: rgbOf.y },
+            { x: 154, y: 216, s: 25, c: rgbOf.r },
+            { x: 84, y: 112, s: 22, c: rgbOf.b },
+            { x: 236, y: 118, s: 24, c: rgbOf.g },
+          ];
+          for (const b of blobs) {
+            if (Math.abs(x - b.x) <= b.s / 2 && Math.abs(y - b.y) <= b.s / 2) {
+              junkColor = b.c;
+              break;
+            }
+          }
+        }
         if (opts.junk && !inCube) {
           // 确定性伪随机杂物块（网格化摆放，尺寸随机，含比贴纸更大的）
           const jx = Math.floor(x / 24);
@@ -393,6 +414,7 @@ console.log('== 6. 合成图像检测（点阵检测器）==');
     junk?: boolean;
     dim?: number;
     bgNoise?: number;
+    sparse?: boolean;
   }[] = [
     {
       name: '标准打乱面（含红橙黄绿蓝白）',
@@ -490,6 +512,19 @@ console.log('== 6. 合成图像检测（点阵检测器）==');
       bgNoise: 0.18,
       junk: true,
     },
+    {
+      name: '稀疏大块陷阱 + 拿远小魔方（锁住"铺满屏幕假格子"回归）',
+      colors: ['w', 'r', 'g', 'b', 'y', 'o', 'r', 'g', 'w'],
+      size: 54,
+      sparse: true,
+    },
+    {
+      name: '稀疏大块 + 杂物 + 拿远',
+      colors: ['g', 'o', 'w', 'r', 'b', 'y', 'w', 'g', 'r'],
+      size: 56,
+      sparse: true,
+      junk: true,
+    },
   ];
   for (const c of cases) {
     const { pd, expect } = makeImage(c.colors, {
@@ -504,8 +539,28 @@ console.log('== 6. 合成图像检测（点阵检测器）==');
       junk: c.junk,
       dim: c.dim,
       bgNoise: c.bgNoise,
+      sparse: c.sparse,
     });
-    run(c.name, detectFace(pd), expect);
+    const dr = detectFace(pd);
+    // 区域诊断（IWDBG=name:x0,y0,x1,y1）：打印该用例图像的分类 ASCII 图
+    const reg = process.env.IWDBG?.split(':');
+    if (reg && reg[0] === c.name) {
+      const head = debugFacePipeline(pd);
+      const [x0, y0, x1, y1] = reg[1].split(',').map(Number);
+      console.log(
+        `  [gridBox] cx=${dr.gridBox?.cx.toFixed(1)} cy=${dr.gridBox?.cy.toFixed(1)} pitch=${dr.gridBox?.pitch.toFixed(1)} angle=${dr.gridBox?.angle.toFixed(2)} fill=${dr.fillRatio.toFixed(2)}`,
+      );
+      console.log(`  [cells] ${dr.colors.map((x) => x ?? '?').join(',')}`);
+      console.log(`  [conf] ${dr.cellConfidence.map((x) => x.toFixed(2)).join(',')}`);
+      const CH = '.WROYGB';
+      console.log(`  [region] ${c.name} cls（${x0},${y0}）-（${x1},${y1}）`);
+      for (let y = y0; y <= y1; y++) {
+        let row = '';
+        for (let x = x0; x <= x1; x++) row += CH[head.cls[y * pd.width + x] + 1];
+        console.log(`  ${String(y).padStart(3)} ${row}`);
+      }
+    }
+    run(c.name, dr, expect);
   }
   // 时序先验：同图二次调用应更快命中（冒烟）
   const { pd, expect } = makeImage(['r', 'w', 'g', 'y', 'o', 'b', 'w', 'g', 'r'], {

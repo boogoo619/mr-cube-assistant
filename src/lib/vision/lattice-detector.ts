@@ -16,7 +16,7 @@
  */
 
 import type { Color } from '../cube/model';
-import { COLOR_IDS, classifyPixel, grayWorldGains } from './color-classify';
+import { COLOR_IDS, classifyPixelRel, grayWorldGains } from './color-classify';
 
 export interface PixelData {
   width: number;
@@ -67,19 +67,34 @@ const OWN_ASPECT_MAX = 0.65;
 const OWN_FILL_MIN = 0.35;
 const SEED_COUNT = 6;
 const PRIOR_SEED_COUNT = 3;
-const NEIGHBOR_HYPOTHESES = 6;
-/** 尺寸档入选条件与数量 */
+const NEIGHBOR_HYPOTHESES = 8;
+/** 邻居面积相似窗：相邻贴纸 ≈ 同尺寸，优先同尺寸邻居而非任意最近块 */
+const NEIGHBOR_AREA_LO = 0.4;
+const NEIGHBOR_AREA_HI = 2.5;
+/**
+ * 占格率下限：真魔方匹配块的平均面积 / 间距² ≥ 此值。
+ * 真面约 0.4~0.7；散落背景块拼出的"铺满屏幕巨无霸假格子"仅 ~0.01。
+ */
+const MIN_CELL_OCCUPANCY = 0.12;
+/** 尺寸档入选条件与数量（拿远时贴纸档总面积小，多取几档保证种子覆盖） */
 const AREA_BAND_MIN_COUNT = 5;
-const AREA_BAND_MAX = 4;
-const POOL_SIZE = 56;
+const AREA_BAND_MAX = 9;
+const POOL_SIZE = 72;
 const NEAREST_DIST_MAX = 4.5; // × √seedArea
 const MATCH_RADIUS = 0.42; // × pitch
 const AREA_MATCH_LO = 0.18;
-const AREA_MATCH_HI = 4.5;
+const AREA_MATCH_HI = 6; // 上限放宽带 2 格粘连块（~2-3×单贴纸面积）
 const MIN_MATCHES = 7;
 const SAMPLE_RADIUS = 0.3; // × pitch
 const CELL_MIN_PIXELS = 8;
 const CELL_CONF_MIN = 0.55;
+/** 局部对比度盒边长：≈ 半张贴纸，盒内均值≈贴纸/黑框混合亮度 */
+const CONTRAST_BOX = 8;
+/** matchLattice 的占用计数 scratch（模块级复用，避免每次检测分配） */
+const matchUsesScratch = new Int32Array(POOL_SIZE + 16);
+const matchMaxUseScratch = new Int8Array(POOL_SIZE + 16);
+/** 噪点洞回填的邻域票数缓冲（模块级复用，避免每次检测分配） */
+const holeCounts = new Int32Array(6);
 const PITCH_MIN = 5;
 const PITCH_MAX_REFIT = 2.2; // 精修后格距相对初值倍数上限
 const ORTHO_COS_MAX = 0.35; // 精修后两轴须接近正交
@@ -268,6 +283,42 @@ interface SizeBand {
   totalArea: number;
 }
 
+/**
+ * 档内空间聚簇选种 — 魔方签名是"若干同尺寸块挤在魔方大小的区域内"。
+ * 尺寸接近的杂物会和贴纸落进同一档，按"面积前三"选种会被杂物挤占；
+ * 改为找档内空间最密集的簇（窗口 ≈ 魔方边长），取簇内大块做种子。
+ */
+function bandClusterSeeds(band: SizeBand): Component[] {
+  const members = band.members; // 已按面积降序
+  const medianA = members[Math.floor(members.length / 2)].area;
+  const w = 3.2 * Math.sqrt(medianA); // 簇窗口 ≈ 魔方边长
+  let bestCenter: Component | null = null;
+  let bestCount = 0;
+  for (const m of members) {
+    let count = 0;
+    for (const o of members) {
+      if (Math.abs(o.cx - m.cx) <= w && Math.abs(o.cy - m.cy) <= w) count++;
+    }
+    if (count > bestCount) {
+      bestCount = count;
+      bestCenter = m;
+    }
+  }
+  if (bestCenter && bestCount >= AREA_BAND_MIN_COUNT) {
+    const c = bestCenter;
+    // 按离簇心距离取种子：贴纸互相紧邻（≤3 格距），偶入簇的大杂物
+    // 离簇心更远，按面积排序会把贴纸再次挤出种子位
+    const cluster = members
+      .filter((o) => Math.abs(o.cx - c.cx) <= w * 1.2 && Math.abs(o.cy - c.cy) <= w * 1.2)
+      .sort(
+        (a, b) =>
+          Math.hypot(a.cx - c.cx, a.cy - c.cy) - Math.hypot(b.cx - c.cx, b.cy - c.cy),
+      );
+    return cluster.slice(0, 5);
+  }
+  return members.slice(0, 3);
+}
+
 function selectSizeBands(comps: Component[]): SizeBand[] {
   const bins = new Map<number, Component[]>();
   for (const c of comps) {
@@ -325,26 +376,37 @@ function matchLattice(
   matchesOut: Match[],
 ): number {
   matchesOut.length = 0;
-  const used = new Set<number>();
   const pitch = latticePitch(l);
   const tol = MATCH_RADIUS * pitch;
+  // 粘连块（同色贴纸被 1~2px 桥焊穿）面积约为单贴纸的 2~3 倍，
+  // 质心落在两格之间 —— 允许按面积占用多个格子，配包含式命中
+  const uses = matchUsesScratch;
+  const maxUse = matchMaxUseScratch;
+  uses.fill(0);
+  for (let k = 0; k < comps.length && k < maxUse.length; k++) {
+    maxUse[k] = Math.max(1, Math.min(3, Math.round(comps[k].area / Math.max(refArea, 1))));
+  }
   for (let j = 0; j < 3; j++) {
     for (let i = 0; i < 3; i++) {
       const c = cellCenter(l, i, j);
       let bestIdx = -1;
       let bestDist = Infinity;
       for (let k = 0; k < comps.length; k++) {
-        if (used.has(k)) continue;
+        if (uses[k] >= maxUse[k]) continue;
         const comp = comps[k];
         if (comp.area < AREA_MATCH_LO * refArea || comp.area > AREA_MATCH_HI * refArea) continue;
         const d = Math.hypot(comp.cx - c.x, comp.cy - c.y);
-        if (d < tol && d < bestDist) {
+        // 半径命中，或格心落在块包围盒内（粘连块的质心在两格之间，
+        // 但包围盒覆盖两格，按包含关系照样可判这两格"有贴纸"）
+        const contained =
+          c.x >= comp.minX && c.x <= comp.maxX && c.y >= comp.minY && c.y <= comp.maxY;
+        if ((d < tol || contained) && d < bestDist) {
           bestDist = d;
           bestIdx = k;
         }
       }
       if (bestIdx >= 0) {
-        used.add(bestIdx);
+        uses[bestIdx]++;
         matchesOut.push({ i, j, comp: comps[bestIdx] });
       }
     }
@@ -417,51 +479,120 @@ function refitLattice(matches: Match[], l0: Lattice): Lattice | null {
 
 // ---- 主入口 -------------------------------------------------------------
 
-export function detectFace(pd: PixelData, prior?: DetectPrior | null): FaceDetection {
+interface PipelineHead {
+  gains: [number, number, number];
+  cls: Int8Array;
+  coloredRatio: number;
+  all: Component[];
+  comps: Component[];
+  bands: ReturnType<typeof selectSizeBands>;
+  pool: Component[];
+  seeds: Component[];
+}
+
+/** 检测管线前半段：分类 → 连通域 → 形状过滤 → 尺寸档 → 候选池/种子 */
+function runPipelineHead(pd: PixelData): PipelineHead {
   const { width, height, data } = pd;
   const n = width * height;
 
   // 第一遍：通道均值 → 灰世界白平衡增益（消除环境光色偏，
-  // 暖光下白色不落黄区是白/黄判定的关键）
+  // 暖光下白色不落黄区是白/黄判定的关键）+ 8×8 局部亮度盒均值
+  // （贴纸亮度是相对黑框的局部对比，不是绝对值）
   let sumR = 0;
   let sumG = 0;
   let sumB = 0;
-  for (let i = 0; i < n; i++) {
-    sumR += data[i * 4];
-    sumG += data[i * 4 + 1];
-    sumB += data[i * 4 + 2];
+  const bw = Math.ceil(width / CONTRAST_BOX);
+  const bh = Math.ceil(height / CONTRAST_BOX);
+  const boxSum = new Float32Array(bw * bh);
+  const boxCnt = new Int32Array(bw * bh);
+  for (let y = 0; y < height; y++) {
+    const brow = ((y / CONTRAST_BOX) | 0) * bw;
+    for (let x = 0; x < width; x++) {
+      const p = (y * width + x) * 4;
+      const r = data[p];
+      const g = data[p + 1];
+      const b = data[p + 2];
+      sumR += r;
+      sumG += g;
+      sumB += b;
+      const bi = brow + ((x / CONTRAST_BOX) | 0);
+      boxSum[bi] += 0.299 * r + 0.587 * g + 0.114 * b;
+      boxCnt[bi]++;
+    }
   }
   // 灰世界修色偏（不做亮度增益：会把整帧传感器噪点放进分类器）
   const [gr, gg, gb] = grayWorldGains(sumR, sumG, sumB, n);
+  const boxMean = new Float32Array(bw * bh);
+  for (let k = 0; k < boxMean.length; k++) boxMean[k] = boxSum[k] / Math.max(boxCnt[k], 1);
 
-  // 第二遍：归一化后分类
+  // 第二遍：归一化 + 局部对比度分类
   const cls = new Int8Array(n).fill(-1);
   let colored = 0;
-  for (let i = 0; i < n; i++) {
-    const c = classifyPixel(
-      data[i * 4] * gr,
-      data[i * 4 + 1] * gg,
-      data[i * 4 + 2] * gb,
-    );
-    if (c) {
-      cls[i] = COLOR_IDS.indexOf(c);
-      colored++;
+  for (let y = 0; y < height; y++) {
+    const brow = ((y / CONTRAST_BOX) | 0) * bw;
+    for (let x = 0; x < width; x++) {
+      const p = (y * width + x) * 4;
+      const r = data[p] * gr;
+      const g = data[p + 1] * gg;
+      const b = data[p + 2] * gb;
+      const bg = boxMean[brow + ((x / CONTRAST_BOX) | 0)];
+      const vRel = (0.299 * r + 0.587 * g + 0.114 * b) / Math.max(bg, 10);
+      const c = classifyPixelRel(r, g, b, vRel);
+      if (c) {
+        cls[y * width + x] = COLOR_IDS.indexOf(c);
+        colored++;
+      }
     }
   }
 
-  const empty: FaceDetection = {
-    ok: false,
-    colors: Array(9).fill(null),
-    cellConfidence: Array(9).fill(0),
-    gridBox: null,
-    components: 0,
-    componentsRaw: 0,
-    fillRatio: 0,
-    meanLuma: 0,
-    coloredRatio: colored / n,
-    tooDark: false,
-    tooSmall: false,
-  };
+  // 1px 腐蚀（4 邻域）：贴纸间/面间的 1~2px 同色桥被 JPEG 压缩与
+  // 边缘误分类焊穿，粘连块质心落在两格之间导致两格全丢（真机照片
+  // "顶行整排丢失"根因）。贴纸 15×17 腐蚀后仍有 13×15 核心，桥必断
+  const eroded = cls.slice();
+  for (let y = 1; y < height - 1; y++) {
+    for (let x = 1; x < width - 1; x++) {
+      const i = y * width + x;
+      const id = cls[i];
+      if (id < 0) continue;
+      if (
+        cls[i - 1] !== id ||
+        cls[i + 1] !== id ||
+        cls[i - width] !== id ||
+        cls[i + width] !== id
+      ) {
+        eroded[i] = -1;
+      }
+    }
+  }
+  cls.set(eroded);
+
+  // 贴纸内部噪点洞回填：高光黑斑会把整张贴纸打成碎片（真机照片
+  // 碎裂根因）。规则：未分类像素的 8 邻域 ≥7 个同类才采纳 ——
+  // 贴纸间 1px 黑缝两侧同类邻居最多 6 个，不会被填掉（不加剧粘连）
+  const filled = cls.slice();
+  for (let y = 1; y < height - 1; y++) {
+    for (let x = 1; x < width - 1; x++) {
+      const i = y * width + x;
+      if (cls[i] >= 0) continue;
+      const counts = holeCounts;
+      counts.fill(0);
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          const id = cls[i + dy * width + dx];
+          if (id >= 0) counts[id]++;
+        }
+      }
+      for (let id = 0; id < 6; id++) {
+        if (counts[id] >= 7) {
+          filled[i] = id;
+          colored++;
+          break;
+        }
+      }
+    }
+  }
+  cls.set(filled);
 
   // 候选贴纸块：连通域 + 自身形状过滤
   const all = connectedComponents(pd, cls);
@@ -476,38 +607,71 @@ export function detectFace(pd: PixelData, prior?: DetectPrior | null): FaceDetec
     if (c.area / (w * h) < OWN_FILL_MIN) continue;
     comps.push(c);
   }
-  if (comps.length < MIN_MATCHES) {
-    empty.components = comps.length;
-    empty.componentsRaw = comps.length;
-    return empty;
-  }
   comps.sort((a, b) => b.area - a.area);
 
   // 真机背景杂物会产生 100~200 个"像方块"的块，若候选池只取
   // 面积最大的几十个，贴纸可能根本进不了池（格恒为 0 的根因）。
   // 策略：按尺寸档分组（魔方签名 = 同尺寸团体），每个入选档的
   // 大块强制进入候选池并贡献种子；全场最大块兜底；先验种子跟踪加速。
-  const rawComponents = comps.length;
   const bands = selectSizeBands(comps);
   const poolSet = new Set<Component>(comps.slice(0, 10));
   for (const band of bands) {
-    for (const c of band.members.slice(0, 10)) poolSet.add(c);
+    for (const c of band.members.slice(0, 14)) poolSet.add(c);
   }
   const pool = [...poolSet].sort((a, b) => b.area - a.area).slice(0, POOL_SIZE);
-  empty.components = pool.length;
-  empty.componentsRaw = rawComponents;
 
   const seeds: Component[] = [];
   for (const c of comps.slice(0, 2)) {
     if (!seeds.includes(c)) seeds.push(c);
   }
   for (const band of bands) {
-    // 每档前 3 名都做种子：档内最大块可能是混进来的大杂物，
-    // 只给档主一次机会会让整档的贴纸全部错过种子位
-    for (const c of band.members.slice(0, 3)) {
+    // 聚簇选种（同尺寸块挤在一起的才是魔方）+ 档主兜底
+    for (const c of [...bandClusterSeeds(band), band.members[0]]) {
       if (!seeds.includes(c)) seeds.push(c);
     }
   }
+  return {
+    gains: [gr, gg, gb],
+    cls,
+    coloredRatio: colored / n,
+    all,
+    comps,
+    bands,
+    pool,
+    seeds,
+  };
+}
+
+/** 诊断导出：照片验证脚本取管线中间产物用，不参与运行时检测路径 */
+export function debugFacePipeline(pd: PixelData): PipelineHead {
+  return runPipelineHead(pd);
+}
+
+export function detectFace(pd: PixelData, prior?: DetectPrior | null): FaceDetection {
+  const { width, height, data } = pd;
+  const head = runPipelineHead(pd);
+  const { cls, comps, pool, seeds, coloredRatio } = head;
+
+  const empty: FaceDetection = {
+    ok: false,
+    colors: Array(9).fill(null),
+    cellConfidence: Array(9).fill(0),
+    gridBox: null,
+    components: 0,
+    componentsRaw: 0,
+    fillRatio: 0,
+    meanLuma: 0,
+    coloredRatio,
+    tooDark: false,
+    tooSmall: false,
+  };
+  if (comps.length < MIN_MATCHES) {
+    empty.components = comps.length;
+    empty.componentsRaw = comps.length;
+    return empty;
+  }
+  empty.components = pool.length;
+  empty.componentsRaw = comps.length;
   if (prior) {
     const byPrior = pool
       .filter((c) => !seeds.includes(c))
@@ -524,29 +688,95 @@ export function detectFace(pd: PixelData, prior?: DetectPrior | null): FaceDetec
   let best: { lattice: Lattice; matches: Match[]; score: number } | null = null;
 
   for (const seed of seeds) {
-    // 多邻居假设：不再只信"最近的一个邻居"定轴向与格距 ——
-    // 杂物残留时最近的常是背景块，轴向猜错则该种子全废。
-    // 取最近的 NEIGHBOR_HYPOTHESES 个邻居逐个试探（近者优先）。
+    // 邻居假设（按间距分箱投票）：真间距有 4 个支持者（四枚相邻贴纸
+    // 距离相同），紧贴魔方的杂物间距是孤例 —— 纯"最近 N 个"会让
+    // 杂物间距挤掉真间距假设。
     const distMax = NEAREST_DIST_MAX * Math.sqrt(seed.area);
-    const neighbors = pool
-      .filter((c) => c !== seed)
+    const candidates = pool
+      .filter(
+        (c) =>
+          c !== seed &&
+          c.area >= NEIGHBOR_AREA_LO * seed.area &&
+          c.area <= NEIGHBOR_AREA_HI * seed.area,
+      )
       .map((c) => ({ c, d: Math.hypot(c.cx - seed.cx, c.cy - seed.cy) }))
       .filter((e) => e.d > PITCH_MIN && e.d < distMax)
       .sort((a, b) => a.d - b.d)
-      .slice(0, NEIGHBOR_HYPOTHESES);
+      .slice(0, 16);
+    const pitchGroups: { pitch: number; count: number; nb: Component }[] = [];
+    for (const e of candidates) {
+      const g = pitchGroups.find((g) => Math.abs(g.pitch - e.d) <= 0.12 * g.pitch);
+      if (g) {
+        g.count++;
+      } else {
+        pitchGroups.push({ pitch: e.d, count: 1, nb: e.c });
+      }
+    }
+    pitchGroups.sort((a, b) => b.count - a.count || a.pitch - b.pitch);
+    const neighbors = pitchGroups.slice(0, NEIGHBOR_HYPOTHESES);
 
-    for (const nb of neighbors) {
-      const pitch0 = nb.d;
-      const ax = (nb.c.cx - seed.cx) / pitch0;
-      const ay = (nb.c.cy - seed.cy) / pitch0;
-      for (const sign of [1, -1]) {
-        const bx = -ay * sign;
-        const by = ax * sign;
+    // 垂直对假设：真魔方的相邻贴纸相对种子构成"等距 + 方向垂直"的
+    // 轴对（上/下/左/右）。它直接给出点阵的两个轴，且不会像分箱组
+    // 代表那样被同距斜向杂物带偏方向。
+    // 间距支持票数：真间距（相邻贴纸）在候选里出现 2~4 次，
+    // 杂物偶然凑出的等距对通常只有孤票 —— 有票支持的垂直对优先
+    const pitchSupport = (pitch: number): number => {
+      let c = 0;
+      for (const e of candidates) {
+        if (Math.abs(e.d - pitch) <= 0.12 * pitch) c++;
+      }
+      return c;
+    };
+    const supportedPairs: { ax: number; ay: number; bx: number; by: number; pitch: number }[] = [];
+    const fallbackPairs: { ax: number; ay: number; bx: number; by: number; pitch: number }[] = [];
+    for (let a = 0; a < candidates.length; a++) {
+      for (let b = a + 1; b < candidates.length; b++) {
+        const ea = candidates[a];
+        const eb = candidates[b];
+        if (Math.abs(ea.d - eb.d) > 0.12 * Math.max(ea.d, eb.d)) continue;
+        const pitch = (ea.d + eb.d) / 2;
+        if (pitch < PITCH_MIN) continue;
+        // 已有相近间距的垂直对则不重复
+        const pool2 = pitchSupport(pitch) >= 2 ? supportedPairs : fallbackPairs;
+        if (pool2.some((pa) => Math.abs(pa.pitch - pitch) <= 0.12 * pitch)) continue;
+        const nax = (ea.c.cx - seed.cx) / ea.d;
+        const nay = (ea.c.cy - seed.cy) / ea.d;
+        const nbx = (eb.c.cx - seed.cx) / eb.d;
+        const nby = (eb.c.cy - seed.cy) / eb.d;
+        if (Math.abs(nax * nbx + nay * nby) > 0.35) continue; // 须近垂直
+        pool2.push({ ax: nax, ay: nay, bx: nbx, by: nby, pitch });
+        if (supportedPairs.length + fallbackPairs.length >= 6) break;
+      }
+      if (supportedPairs.length + fallbackPairs.length >= 6) break;
+    }
+
+    // 有票垂直对 → 孤票垂直对 → 分箱组兜底
+    const hypotheses: { ax: number; ay: number; bx: number; by: number; pitch: number }[] = [];
+    hypotheses.push(...supportedPairs, ...fallbackPairs);
+    for (const g of neighbors) {
+      hypotheses.push({
+        ax: (g.nb.cx - seed.cx) / g.pitch,
+        ay: (g.nb.cy - seed.cy) / g.pitch,
+        bx: 0,
+        by: 0, // 分箱组保留双垂直向试探（下方 sign 循环）
+        pitch: g.pitch,
+      });
+    }
+
+    for (const nb of hypotheses) {
+      const pitch0 = nb.pitch;
+      const ax = nb.ax;
+      const ay = nb.ay;
+      const isPair = nb.bx !== 0 || nb.by !== 0;
+      const signs: [number, number][] = isPair ? [[nb.bx, nb.by]] : [[-ay, ax], [ay, -ax]];
+      for (const [sbx, sby] of signs) {
+        const bx = sbx;
+        const by = sby;
         for (let ox = -1; ox <= 1; ox++) {
           for (let oy = -1; oy <= 1; oy++) {
             const l0: Lattice = {
               ox: seed.cx - ox * pitch0 * ax - oy * pitch0 * bx,
-              oy: seed.cy - oy * pitch0 * ay - oy * pitch0 * by,
+              oy: seed.cy - ox * pitch0 * ay - oy * pitch0 * by,
               ux: pitch0 * ax,
               uy: pitch0 * ay,
               vx: pitch0 * bx,
@@ -565,6 +795,16 @@ export function detectFace(pd: PixelData, prior?: DetectPrior | null): FaceDetec
             const finalMatches: Match[] = [];
             const m1 = matchLattice(latti, pool, seed.area, finalMatches);
             if (m1 < MIN_MATCHES || !finalMatches.some((m) => m.i === 1 && m.j === 1)) continue;
+            // 占格率：真魔方的匹配块应占满各自格子（面积/间距² ≥ 下限）。
+            // 拿远时散落的大背景块会拼出铺满屏幕的巨无霸假格子 ——
+            // 其块面积仅为格子的零头，在此出局。
+            const occPitch = latticePitch(latti);
+            const occAreas = finalMatches.map((m) =>
+              Math.min(m.comp.area, 2 * occPitch * occPitch),
+            );
+            const occMean =
+              occAreas.reduce((a, b) => a + b, 0) / Math.max(occAreas.length, 1);
+            if (occMean < MIN_CELL_OCCUPANCY * occPitch * occPitch) continue;
             // 评分：命中数 × 面积一致性 × 先验连续性（与上帧点阵贴近加分，
             // 抑制噪声点阵与真点阵之间来回跳导致的格子频闪）
             const areas = finalMatches.map((m) => m.comp.area);
@@ -572,7 +812,10 @@ export function detectFace(pd: PixelData, prior?: DetectPrior | null): FaceDetec
             const varArea =
               areas.reduce((a, b) => a + (b - meanArea) ** 2, 0) / areas.length;
             const consistency = varArea > 0 ? meanArea / Math.sqrt(varArea) : 10;
-            let score = m1 * 10 + Math.min(consistency, 10);
+            // 占格密度入分：9/9 命中+高一致性下真点阵与垃圾点阵可能同分
+            // （稀疏大块对抗用例的平局败因），密度是两者最稳定的分离面
+            const occRatio = Math.min(occMean / (occPitch * occPitch), 1);
+            let score = m1 * 10 + Math.min(consistency, 10) + occRatio * 10;
             if (prior) {
               const cc = cellCenter(latti, 1, 1);
               if (Math.hypot(cc.x - prior.cx, cc.y - prior.cy) < 1.6 * prior.pitch) {
@@ -657,10 +900,10 @@ export function detectFace(pd: PixelData, prior?: DetectPrior | null): FaceDetec
     cellConfidence,
     gridBox,
     components: pool.length,
-    componentsRaw: rawComponents,
+    componentsRaw: comps.length,
     fillRatio: best.matches.length / 9,
     meanLuma,
-    coloredRatio: colored / n,
+    coloredRatio,
     tooDark: meanLuma < 0.2,
     tooSmall: pitch < PITCH_MIN + 1,
   };
