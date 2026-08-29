@@ -194,17 +194,33 @@ console.log('== 4. 扫描闭环模拟（随机起始持法 × 20）==');
 
 console.log('== 5. 校验器对损坏的检出 ==');
 {
-  const state = moveSequenceToState(solvedState(), randomScramble(20));
+  let rngState5 = 1234;
+  const rng5 = () => {
+    rngState5 = (rngState5 * 1103515245 + 12345) % 2147483648;
+    return rngState5 / 2147483648;
+  };
+  const state = moveSequenceToState(solvedState(), randomScramble(20, rng5));
   check(validateState(state).ok, '打乱状态通过校验');
   // 单贴纸换色 → 颜色计数破坏
   const s1 = cloneState(state);
   s1[0] = s1[0] === 'white' ? 'yellow' : 'white';
   check(!validateState(s1).ok, '单贴纸换色被检出');
-  // 交换两枚角贴纸 → 块组合破坏
+  // 交换两枚不同色的角贴纸 → 块组合破坏
   const s2 = cloneState(state);
-  const a = s2[0];
-  s2[0] = s2[2];
-  s2[2] = a;
+  let i1 = -1;
+  let i2 = -1;
+  for (let a = 0; a < 54 && i2 < 0; a++) {
+    for (let b = a + 1; b < 54; b++) {
+      if (s2[a] !== s2[b] && s2[a] !== null && s2[b] !== null) {
+        i1 = a;
+        i2 = b;
+        break;
+      }
+    }
+  }
+  const tmp = s2[i1];
+  s2[i1] = s2[i2];
+  s2[i2] = tmp;
   check(!validateState(s2).ok, '交换角贴纸被检出');
   // 整面旋转 90°（贴纸排布歪）→ 大概率非法
   const s3 = cloneState(state);
@@ -232,6 +248,7 @@ console.log('== 6. 合成图像检测（点阵检测器）==');
       finger?: boolean;
       offX?: number;
       offY?: number;
+      cast?: [number, number, number];
     } = {},
   ): { pd: { width: number; height: number; data: Uint8ClampedArray }; expect: string[] } => {
     const W = 320;
@@ -302,9 +319,10 @@ console.log('== 6. 合成图像检测（点阵检测器）==');
             color = [208, 164, 126];
           }
         }
-        data[bi] = color[0];
-        data[bi + 1] = color[1];
-        data[bi + 2] = color[2];
+        const cast = opts.cast;
+        data[bi] = cast ? color[0] * cast[0] : color[0];
+        data[bi + 1] = cast ? color[1] * cast[1] : color[1];
+        data[bi + 2] = cast ? color[2] * cast[2] : color[2];
         data[bi + 3] = 255;
       }
     }
@@ -336,6 +354,7 @@ console.log('== 6. 合成图像检测（点阵检测器）==');
     finger?: boolean;
     offX?: number;
     offY?: number;
+    cast?: [number, number, number];
   }[] = [
     {
       name: '标准打乱面（含红橙黄绿蓝白）',
@@ -385,6 +404,20 @@ console.log('== 6. 合成图像检测（点阵检测器）==');
       offY: -46,
       clutter: true,
     },
+    {
+      name: '暖光色偏 1.28/0.72（白≠黄关键考题）',
+      colors: ['w', 'y', 'w', 'y', 'w', 'y', 'g', 'r', 'b'],
+      size: 90,
+      cast: [1.28, 1.0, 0.72],
+      clutter: true,
+    },
+    {
+      name: '冷光色偏 0.75/1.3',
+      colors: ['w', 'y', 'o', 'g', 'w', 'b', 'r', 'w', 'y'],
+      size: 90,
+      cast: [0.75, 1.0, 1.3],
+      clutter: true,
+    },
   ];
   for (const c of cases) {
     const { pd, expect } = makeImage(c.colors, {
@@ -395,6 +428,7 @@ console.log('== 6. 合成图像检测（点阵检测器）==');
       finger: c.finger,
       offX: c.offX,
       offY: c.offY,
+      cast: c.cast,
     });
     run(c.name, detectFace(pd), expect);
   }

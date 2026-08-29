@@ -1,6 +1,8 @@
 /**
  * 像素级颜色分类 — HSV 阈值法（六色 + 未知）。
- * 从旧检测器抽出为公共模块，供点阵检测器与调试工具复用。
+ *
+ * 阈值按"白平衡归一化后"的像素设定：调用方（检测器）先做灰世界增益校正，
+ * 消除环境光色偏（暖光下白色不落黄区是白/黄判定的关键）。
  */
 
 import type { Color } from '../cube/model';
@@ -11,6 +13,11 @@ const YELLOW_HIGH = 78;
 const GREEN_HIGH = 172;
 const BLUE_HIGH = 270;
 
+/** 白色判定：饱和度上限（暖光残留色偏余量） */
+const WHITE_SAT_MAX = 0.34;
+/** 白色判定：亮度下限 */
+const WHITE_VAL_MIN = 0.45;
+
 export const COLOR_IDS: readonly (Color | null)[] = [
   'white',
   'red',
@@ -20,16 +27,17 @@ export const COLOR_IDS: readonly (Color | null)[] = [
   'blue',
 ];
 
-/** RGB [0..255] → 颜色分类；null = 未知 */
+/** RGB [0..255]（建议先归一化）→ 颜色分类；null = 未知 */
 export function classifyPixel(r: number, g: number, b: number): Color | null {
   const max = Math.max(r, g, b);
   const min = Math.min(r, g, b);
   const v = max / 255;
-  if (v < 0.14) return null; // 阴影/黑
+  if (v < 0.12) return null; // 阴影/黑
   const d = (max - min) / 255;
   const s = max === 0 ? 0 : d / v;
-  if (s < 0.2) {
-    return v > 0.32 ? 'white' : null;
+  // 白：低饱和 + 足够亮（先于色相判定，避免暖光色偏把白吃进黄区）
+  if (s <= WHITE_SAT_MAX) {
+    return v >= WHITE_VAL_MIN ? 'white' : null;
   }
   let h: number;
   if (max === r) {
@@ -46,4 +54,28 @@ export function classifyPixel(r: number, g: number, b: number): Color | null {
   if (h < GREEN_HIGH) return 'green';
   if (h < BLUE_HIGH) return 'blue';
   return null; // 紫/粉红等环境色不认
+}
+
+/** 通道增益钳制范围（避免极端场景放大噪声） */
+export const GAIN_MIN = 0.65;
+export const GAIN_MAX = 1.55;
+
+/**
+ * 灰世界白平衡：整帧通道均值 → 各通道增益（乘到像素上后三通道均值相等）。
+ * 返回 [gr, gg, gb]；画面过暗（无可信统计）时返回 [1,1,1]。
+ */
+export function grayWorldGains(
+  sumR: number,
+  sumG: number,
+  sumB: number,
+  count: number,
+): [number, number, number] {
+  if (count < 500) return [1, 1, 1];
+  const mr = sumR / count;
+  const mg = sumG / count;
+  const mb = sumB / count;
+  const avg = (mr + mg + mb) / 3;
+  if (avg < 8) return [1, 1, 1]; // 过暗，不校正
+  const clamp = (x: number): number => Math.min(GAIN_MAX, Math.max(GAIN_MIN, x));
+  return [clamp(avg / mr), clamp(avg / mg), clamp(avg / mb)];
 }

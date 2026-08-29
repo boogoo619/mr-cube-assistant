@@ -16,7 +16,7 @@
  */
 
 import type { Color } from '../cube/model';
-import { COLOR_IDS, classifyPixel } from './color-classify';
+import { COLOR_IDS, classifyPixel, grayWorldGains } from './color-classify';
 
 export interface PixelData {
   width: number;
@@ -41,6 +41,8 @@ export interface FaceDetection {
   colors: (Color | null)[];
   cellConfidence: number[];
   gridBox: GridBox | null;
+  /** 候选贴纸块数量（定位层健康度，供 HUD） */
+  components: number;
   /** 点阵命中格数 / 9 */
   fillRatio: number;
   meanLuma: number;
@@ -57,16 +59,17 @@ export interface DetectPrior {
 
 // ---- 调参常量（320×240 基准） -------------------------------------------
 
-const MIN_CELL_AREA = 9;
+const MIN_CELL_AREA = 6;
 const MAX_COMPONENT_AREA_RATIO = 0.25;
-const OWN_ASPECT_MAX = 0.55;
-const OWN_FILL_MIN = 0.4;
+const OWN_ASPECT_MAX = 0.65;
+const OWN_FILL_MIN = 0.35;
 const SEED_COUNT = 6;
+const PRIOR_SEED_COUNT = 3;
 const POOL_SIZE = 56;
 const NEAREST_DIST_MAX = 4.5; // × √seedArea
-const MATCH_RADIUS = 0.38; // × pitch
-const AREA_MATCH_LO = 0.22;
-const AREA_MATCH_HI = 3.8;
+const MATCH_RADIUS = 0.42; // × pitch
+const AREA_MATCH_LO = 0.18;
+const AREA_MATCH_HI = 4.5;
 const MIN_MATCHES = 7;
 const SAMPLE_RADIUS = 0.3; // × pitch
 const CELL_MIN_PIXELS = 8;
@@ -350,10 +353,28 @@ function refitLattice(matches: Match[], l0: Lattice): Lattice | null {
 export function detectFace(pd: PixelData, prior?: DetectPrior | null): FaceDetection {
   const { width, height, data } = pd;
   const n = width * height;
+
+  // 第一遍：通道均值 → 灰世界白平衡增益（消除环境光色偏，
+  // 暖光下白色不落黄区是白/黄判定的关键）
+  let sumR = 0;
+  let sumG = 0;
+  let sumB = 0;
+  for (let i = 0; i < n; i++) {
+    sumR += data[i * 4];
+    sumG += data[i * 4 + 1];
+    sumB += data[i * 4 + 2];
+  }
+  const [gr, gg, gb] = grayWorldGains(sumR, sumG, sumB, n);
+
+  // 第二遍：归一化后分类
   const cls = new Int8Array(n).fill(-1);
   let colored = 0;
   for (let i = 0; i < n; i++) {
-    const c = classifyPixel(data[i * 4], data[i * 4 + 1], data[i * 4 + 2]);
+    const c = classifyPixel(
+      data[i * 4] * gr,
+      data[i * 4 + 1] * gg,
+      data[i * 4 + 2] * gb,
+    );
     if (c) {
       cls[i] = COLOR_IDS.indexOf(c);
       colored++;
@@ -365,6 +386,7 @@ export function detectFace(pd: PixelData, prior?: DetectPrior | null): FaceDetec
     colors: Array(9).fill(null),
     cellConfidence: Array(9).fill(0),
     gridBox: null,
+    components: 0,
     fillRatio: 0,
     meanLuma: 0,
     coloredRatio: colored / n,
@@ -385,23 +407,25 @@ export function detectFace(pd: PixelData, prior?: DetectPrior | null): FaceDetec
     if (c.area / (w * h) < OWN_FILL_MIN) continue;
     comps.push(c);
   }
+  empty.components = comps.length;
   if (comps.length < MIN_MATCHES) return empty;
   comps.sort((a, b) => b.area - a.area);
 
-  // 种子：有先验时优先取先验附近的块（时序跟踪），否则按面积
+  // 种子混合策略：面积最大若干 + （若有先验）先验附近若干。
+  // 纯先验选种在翻面等大动作后会指向背景块，导致第二面识别不出 ——
+  // 面积种子保证全局兜底，先验种子只做跟踪加速。
   const pool = comps.slice(0, POOL_SIZE);
-  let seeds: Component[];
+  const seeds: Component[] = pool.slice(0, SEED_COUNT);
   if (prior) {
-    seeds = pool
-      .slice()
+    const byPrior = pool
+      .filter((c) => !seeds.includes(c))
       .sort(
         (a, b) =>
           Math.hypot(a.cx - prior.cx, a.cy - prior.cy) -
           Math.hypot(b.cx - prior.cx, b.cy - prior.cy),
       )
-      .slice(0, SEED_COUNT);
-  } else {
-    seeds = pool.slice(0, SEED_COUNT);
+      .slice(0, PRIOR_SEED_COUNT);
+    seeds.push(...byPrior);
   }
 
   const matches: Match[] = [];
@@ -529,6 +553,7 @@ export function detectFace(pd: PixelData, prior?: DetectPrior | null): FaceDetec
     colors,
     cellConfidence,
     gridBox,
+    components: comps.length,
     fillRatio: best.matches.length / 9,
     meanLuma,
     coloredRatio: colored / n,

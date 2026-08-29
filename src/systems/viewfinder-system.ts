@@ -347,37 +347,46 @@ export class ViewfinderFlowSystem extends createSystem({
       debugStats.det = r
         ? `${det.stable ? '稳定' : det.ok ? '有效' : r.gridBox ? '有框' : '无'} c=${
             (det.colors[4] ?? '?')[0]
-          } ${this.detectMsEMA.toFixed(0)}ms/${(1000 / Math.max(DETECT_INTERVAL, 0.001)).toFixed(0)}`
+          } 块${r.components} 格${(r.fillRatio * 9).toFixed(0)}/9 ${this.detectMsEMA.toFixed(0)}ms`
         : '-';
       if (flowPhase.peek() === 'scanning') {
         debugLog(
           'det',
           `${det.stable ? 'STABLE' : det.ok ? 'ok' : r?.gridBox ? 'box' : 'none'} ` +
             `colors=${det.colors.map((c) => (c ? c[0] : '?')).join('')} ` +
-            `fill=${(r?.fillRatio ?? 0).toFixed(2)} luma=${(r?.meanLuma ?? 0).toFixed(2)} ` +
-            `cost=${this.detectMsEMA.toFixed(0)}ms`,
+            `块=${r?.components ?? 0} 命中=${((r?.fillRatio ?? 0) * 9).toFixed(0)}/9 ` +
+            `luma=${(r?.meanLuma ?? 0).toFixed(2)} cost=${this.detectMsEMA.toFixed(0)}ms`,
         );
       }
     }
   }
 
   private prior: DetectPrior | null = null;
+  private priorTime = -1e9;
 
   private runDetection(video: HTMLVideoElement): void {
     this.detectCount++;
     this.detectCtx.drawImage(video, 0, 0, DETECT_W, DETECT_H);
     const img = this.detectCtx.getImageData(0, 0, DETECT_W, DETECT_H);
+    const nowS = performance.now() / 1000;
+    // 先验只在 1.5s 内有效：翻面等大动作后过期，避免误导选种
+    const prior = this.prior && nowS - this.priorTime < 1.5 ? this.prior : null;
     const result = detectFace(
       {
         width: DETECT_W,
         height: DETECT_H,
         data: img.data,
       },
-      this.prior,
+      prior,
     );
-    this.prior = result.gridBox
-      ? { cx: result.gridBox.cx, cy: result.gridBox.cy, pitch: result.gridBox.pitch }
-      : null;
+    if (result.gridBox) {
+      this.prior = {
+        cx: result.gridBox.cx,
+        cy: result.gridBox.cy,
+        pitch: result.gridBox.pitch,
+      };
+      this.priorTime = nowS;
+    }
     this.lastResult = result;
 
     const sig = result.colors.map((c) => c ?? '?').join('');
@@ -386,11 +395,13 @@ export class ViewfinderFlowSystem extends createSystem({
 
     const now = performance.now() / 1000;
     const n = this.signatures.length;
-    const k = Math.min(n, STABLE_SAMPLES);
-    let uniform = true;
+    const k = Math.min(n, STABLE_SAMPLES + 1);
+    // 容忍单帧闪烁：最近 k 帧中与本帧一致且 ok 的 ≥ STABLE_SAMPLES
+    let agree = 0;
     for (let i = n - k; i < n; i++) {
-      if (this.signatures[i].sig !== sig || !this.signatures[i].ok) uniform = false;
+      if (this.signatures[i].sig === sig && this.signatures[i].ok) agree++;
     }
+    const uniform = agree >= STABLE_SAMPLES;
     if (uniform) {
       if (this.stableSig !== sig) {
         this.stableSig = sig;
