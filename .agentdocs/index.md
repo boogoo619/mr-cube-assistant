@@ -26,3 +26,5 @@
 - 面板 poke 滞回（260830 起）：压至键面下 3mm 触发，解锁需抬过键面 8mm（`RELEASE_ABOVE`）或离开键矩形；深度穿透不解锁（与长按"穿透不取消"一致）。用例 11 断言抖动/穿透不重触发。若再出现"按一次反复触发"，优先怀疑此滞回窗被改小。
 - 手部视觉模型已禁用（260830 起）：框架 `XRInputManager` 每帧强制 `visual.model.visible = isPrimary`，绕过 `toggleVisual(false)` 的 `visualsEnabled` 标志，故单靠 toggleVisual 手模型仍渲染。禁用 = `disableHandVisuals`（关标志，跳过逐帧关节矩阵同步）+ `stripHandVisualModels`（每帧把模型移出场景图兜底），两助手在 `src/app/hands.ts`，由 `ControlPanelSystem` 挂载（init 调前者、update 首行调后者）。关节追踪/pinch 抓取/面板判定不受影响。
 - 模拟手验证：左手根 (0.25,1.35,0.45)、右手根 (0.28,1.343,0.588)（右手食指尖 = 根 + (-0.034,0.067,-0.037)，拇指侧 = +X）可稳定触发展开；头显需 yaw 180° 朝 +Z 才能看到内容；小指侧探测点 (0.20,1.343,0.588) 不应触发展开（回归用）。
+- 真机照片基准 `verification-images/` 仅本地保留、已入 .gitignore（20260830 发布公开仓库时已从全部 git 历史清除，远程为 github.com/boogoo619/mr-cube-assistant）。`scripts/photo-check.ts` 依赖该目录，新克隆环境缺失时脚本自动跳过——这是预期行为，不要试图把照片重新提交入库。
+- 仓库中曾混入异物目录 `triathlon/`（另一项目的 Strava 训练数据，20260830 已删除，未进过 git 历史）。若再现陌生目录，先确认归属再处理。
