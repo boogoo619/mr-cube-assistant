@@ -1,11 +1,14 @@
 /**
  * FollowFlowSystem — 跟随阶段（DESIGN §6）。
  *
- * 手动模式：当前步无限循环（0.8s 转动 → 停顿 → 0.3s 倒放复位 → 重播），
+ * 手动模式：当前步无限循环（1.5s 转动 → 停顿 → 0.3s 倒放复位 → 重播），
  *   上一步/下一步由玩家驱动，可连点连退。
- * 自动模式：定时步进（悠闲 6s / 标准 4s / 熟练 2.5s，含动画）；
- *   面板展开即冻结（当前动画播完停在完成姿态），收起后倒数 3 秒恢复，
- *   倒数期间再靠近立即取消；任何进入自动的路径都经过同一倒数。
+ * 自动模式：指示一步 → 立即播放动画（慢速让玩家看清）→ 停顿观察/操作
+ *   → 下一步。节奏由倍速阶梯控制（慢一点/常速/快一点，连点连调，
+ *   0.5×–4×；常速 = 1.5s 动画 + 2.5s 停顿）；倍速跨重扫保留；
+ *   面板展开即冻结（当前动画播完停在完成姿态），收起后倒数 3 秒恢复并直接播放，
+ *   倒数期间再靠近立即取消；任何进入自动的路径（含跟随开场）都经过同一倒数 ——
+ *   绿面锁定转场后先 3-2-1 倒数给玩家就位时间，倒数结束立即播第一步。
  *
  * 记账约定：cubeAt = 'pre' | 'post' 表示魔方相对当前演示步的前/后置状态。
  */
@@ -19,15 +22,17 @@ import {
   panelExpanded,
   rescanRequested,
   scanCompleted,
-  speedIndex,
   type PlayMode,
 } from '../app/state';
 import { cubeView, hintPanel, countdownPanel } from './cube-system';
 import { Sfx } from '../app/sounds';
 import { debugLog, debugStats } from '../app/debug';
 
-const SPEEDS = [6, 4, 2.5]; // 秒/步（含动画）
-const ANIM_PLAY = 0.8;
+const SPEED_LADDER = [0.5, 0.75, 1, 1.5, 2, 3, 4]; // 播放倍速阶梯（慢一点/快一点连点连调）
+const BASE_DWELL = 2.5; // 常速：播放完成后的停顿秒数（观察/操作）
+const BASE_ANIM = 1.5; // 常速：正向演示动画时长
+const MIN_ANIM = 0.3; // 倍速下动画时长下限
+const MANUAL_PLAY = 1.5; // 手动模式循环动画（玩家自定节奏，不随倍速）
 const ANIM_REWIND = 0.3;
 const MANUAL_HOLD = 1.2;
 const MANUAL_PAUSE = 0.45;
@@ -51,7 +56,8 @@ class FollowFlow {
   steps: Move[] = [];
   rg = 0;
   mode: PlayMode = 'auto';
-  speed = 1;
+  /** 倍速阶梯下标（SPEED_LADDER），跨重扫保留 */
+  ladderIdx = SPEED_LADDER.indexOf(1);
   i = 0;
   animating = false;
   /** 魔方相对 steps[i] 的状态（手动循环维护） */
@@ -65,15 +71,17 @@ class FollowFlow {
   started = false;
   celebrating = false;
   private pendingManualAfterAuto = false;
+  /** 会话代号：start/requestRescan 时递增；在飞回调据此识别自己已过期并作废 */
+  private epoch = 0;
 
   start(cells: readonly (string | null)[], rg: number, moves: readonly Move[]): void {
     void cells;
+    this.epoch++;
     this.rg = rg;
     this.steps = moves.slice();
     this.started = true;
     this.mode = 'auto';
     followMode.value = 'auto';
-    this.speed = speedIndex.peek();
     this.i = 0;
     this.animating = false;
     this.manual = null;
@@ -85,10 +93,11 @@ class FollowFlow {
     this.celebrating = false;
     this.pendingManualAfterAuto = false;
     this.hideCountdown();
+    cubeView.setPaused(false);
     flowPhase.value = 'following';
     debugLog('follow', `跟随开始：${moves.length} 步，模式=${this.mode}`);
-    Sfx.play('pop');
     this.showStep(0);
+    this.startCountdown(); // 绿面锁定后 3-2-1 倒数让玩家就位，结束即播第一步
   }
 
   get total(): number {
@@ -104,7 +113,7 @@ class FollowFlow {
       mode: this.mode,
       stepIndex: this.i,
       total: this.total,
-      speed: this.speed,
+      speed: this.speedFactor,
       running:
         this.started &&
         this.mode === 'auto' &&
@@ -141,7 +150,9 @@ class FollowFlow {
       }
       this.manual = null;
       this.animating = true;
-      void cubeView.turnLayer(this.steps[this.i], this.rg, 0.65).then(() => {
+      const ep = this.epoch;
+      void cubeView.turnLayer(this.steps[this.i], this.rg, MANUAL_PLAY).then(() => {
+        if (this.epoch !== ep) return; // 重扫/新会话已开始，本回调作废
         this.animating = false;
         this.i++;
         this.showStep(this.i);
@@ -168,11 +179,13 @@ class FollowFlow {
   private undoToPrev(): void {
     this.manual = null;
     this.animating = true;
+    const ep = this.epoch;
     // post → 撤销当前步与上一步；pre → 只撤销上一步
     const undos = this.cubeAt === 'post' ? [this.i, this.i - 1] : [this.i - 1];
     const run = (queue: number[]): void => {
       const idx = queue.shift();
       if (idx === undefined) {
+        if (this.epoch !== ep) return;
         this.animating = false;
         this.i--;
         this.showStep(this.i);
@@ -184,6 +197,7 @@ class FollowFlow {
         return;
       }
       void cubeView.turnLayer(this.steps[idx], this.rg, ANIM_REWIND + 0.12, true).then(() => {
+        if (this.epoch !== ep) return; // 重扫后不得继续倒放
         run(queue);
       });
     };
@@ -193,7 +207,9 @@ class FollowFlow {
   private finishLastStep(): void {
     this.manual = null;
     this.animating = true;
-    void cubeView.turnLayer(this.steps[this.i], this.rg, ANIM_PLAY).then(() => {
+    const ep = this.epoch;
+    void cubeView.turnLayer(this.steps[this.i], this.rg, MANUAL_PLAY).then(() => {
+      if (this.epoch !== ep) return;
       this.animating = false;
       this.i++;
       this.celebrate();
@@ -232,21 +248,50 @@ class FollowFlow {
     }
   }
 
-  setSpeed(idx: number): void {
-    if (idx === this.speed) return;
-    this.speed = idx;
-    speedIndex.value = idx;
+  /** 慢一点(-1)/快一点(+1)：沿倍速阶梯移动，端点处给错误音反馈 */
+  speedStep(dir: 1 | -1): void {
+    const next = this.ladderIdx + dir;
+    if (next < 0 || next >= SPEED_LADDER.length) {
+      Sfx.play('error', 0.35);
+      return;
+    }
+    this.ladderIdx = next;
     Sfx.play('click', 0.7);
   }
 
-  /** 面板展开/收起（自动模式冻结与恢复） */
+  /** 恢复常速（已是常速则静默，由面板侧给轻反馈） */
+  speedReset(): void {
+    if (this.speedFactor === 1) return;
+    this.ladderIdx = SPEED_LADDER.indexOf(1);
+    Sfx.play('click', 0.7);
+  }
+
+  get speedFactor(): number {
+    return SPEED_LADDER[this.ladderIdx];
+  }
+
+  private dwellSec(): number {
+    return BASE_DWELL / this.speedFactor;
+  }
+
+  private animSec(): number {
+    return Math.max(MIN_ANIM, BASE_ANIM / this.speedFactor);
+  }
+
+  /** 面板展开/收起：展开即时冻结示范（含当前动画，任意模式），收起后自动模式经倒数恢复 */
   setPanelExpanded(expanded: boolean): void {
     panelExpanded.value = expanded;
-    if (!this.started || this.celebrating || this.mode !== 'auto') return;
+    // 菜单呼出 → 永远自动暂停：补间冻结在当前姿态，恢复后从断点续走
+    // （一切状态推进都以 turnLayer 的 promise 为准，冻结期间不会有记账漂移）
+    cubeView.setPaused(expanded);
+    if (!this.started || this.celebrating) return;
     if (expanded) {
-      this.frozen = true; // 冻结：当前动画自然播完停在完成姿态
-      this.cancelCountdown();
-    } else if (this.frozen && this.countdown === null) {
+      if (this.mode === 'auto') {
+        this.frozen = true; // 冻结：不再步进（当前动画由补间暂停停在中途）
+        this.cancelCountdown();
+      }
+      // 手动模式：循环动画被补间暂停自然停住，无需额外标志
+    } else if (this.mode === 'auto' && this.frozen && this.countdown === null) {
       this.startCountdown();
     }
   }
@@ -254,6 +299,7 @@ class FollowFlow {
   requestRescan(): void {
     if (!this.started) return;
     debugLog('follow', '长按触发重新扫描');
+    cubeView.setPaused(false); // 键盘直达重扫不经面板收起，确保补间恢复
     this.clearStepVisuals();
     this.manual = null;
     this.animating = false;
@@ -261,8 +307,25 @@ class FollowFlow {
     this.hideCountdown();
     this.started = false;
     this.celebrating = false;
+    // 作废本会话全部在飞回调（转动完成后不得再 showStep/续转/庆祝），
+    // 并把会话状态清零 —— 残留的 steps/i 不得影响下一次扫描-跟随。
+    this.epoch++;
+    this.steps = [];
+    this.i = 0;
+    this.cubeAt = 'pre';
+    this.autoElapsed = 0;
+    this.frozen = false;
+    this.pendingPrev = 0;
+    this.pendingManualAfterAuto = false;
     cubeView.stopCelebrate();
     rescanRequested.value = rescanRequested.peek() + 1;
+  }
+
+  /** 调试：跳过剩余步骤直接庆祝（键盘 C，秒进庆祝验证舞蹈/彩纸） */
+  debugCelebrate(): void {
+    if (!this.started || this.celebrating) return;
+    this.i = this.total;
+    this.celebrate();
   }
 
   // ------------------------------------------------------------------
@@ -273,6 +336,7 @@ class FollowFlow {
     hintPanel.setText(moveInstruction(step), progressText(i, this.total));
     cubeView.setLayerHighlight(step, this.rg, true);
     cubeView.setArrow(step, this.rg, true);
+    cubeView.setStepTilt(step); // 整体倾斜露出目标面与箭头
   }
 
   private clearStepVisuals(): void {
@@ -280,13 +344,16 @@ class FollowFlow {
       cubeView.setLayerHighlight({ face: f, turns: 1 }, this.rg, false);
       cubeView.setArrow({ face: f, turns: 1 }, this.rg, false);
     }
+    cubeView.setStepTilt(null);
   }
 
   private startManualLoop(): void {
     this.manual = { phase: 'play', t: 0 };
     this.cubeAt = 'pre';
     this.animating = true;
-    void cubeView.turnLayer(this.steps[this.i], this.rg, ANIM_PLAY).then(() => {
+    const ep = this.epoch;
+    void cubeView.turnLayer(this.steps[this.i], this.rg, MANUAL_PLAY).then(() => {
+      if (this.epoch !== ep) return;
       this.animating = false;
     });
   }
@@ -296,7 +363,7 @@ class FollowFlow {
   private startCountdown(): void {
     this.countdown = COUNTDOWN_SEC;
     this.countdownShownDigit = -1;
-    debugLog('follow', '面板收起 → 3 秒倒数恢复自动');
+    debugLog('follow', '3 秒倒数后开始/恢复自动播放');
   }
 
   private cancelCountdown(): void {
@@ -326,14 +393,15 @@ class FollowFlow {
       if (panelExpanded.peek()) {
         this.frozen = true;
       } else {
+        this.frozen = false; // 解除展开冻结 —— 否则 updateAuto 永远早退（面板展开过一次就再也不同步）
         Sfx.play('go');
-        this.autoElapsed = 0;
+        this.autoElapsed = Infinity; // 倒数已让玩家就位，恢复后直接播放当前步
       }
     }
   }
 
   private celebrate(): void {
-    if (this.celebrating) return;
+    if (!this.started || this.celebrating) return;
     debugLog('follow', '全部完成 🎉');
     this.celebrating = true;
     this.manual = null;
@@ -393,41 +461,52 @@ class FollowFlow {
       m.phase = 'rewind';
       m.t = 0;
       this.animating = true;
+      const ep = this.epoch;
       void cubeView.turnLayer(this.steps[this.i], this.rg, ANIM_REWIND, true).then(() => {
+        if (this.epoch !== ep) return;
         this.animating = false;
       });
     } else if (m.phase === 'pause' && m.t >= MANUAL_PAUSE) {
       m.phase = 'play';
       m.t = 0;
       this.animating = true;
-      void cubeView.turnLayer(this.steps[this.i], this.rg, ANIM_PLAY).then(() => {
+      const ep = this.epoch;
+      void cubeView.turnLayer(this.steps[this.i], this.rg, MANUAL_PLAY).then(() => {
+        if (this.epoch !== ep) return;
         this.animating = false;
       });
     }
   }
 
+  /** 自动模式：立即播放当前步动画（播完后停顿 dwellSec 再播下一步），动画时长随倍速 */
+  private playAutoStep(): void {
+    this.autoElapsed = 0;
+    this.animating = true;
+    const step = this.steps[this.i];
+    const ep = this.epoch;
+    void cubeView.turnLayer(step, this.rg, this.animSec()).then(() => {
+      if (this.epoch !== ep) return; // 重扫后不得推进/庆祝
+      this.animating = false;
+      this.i++;
+      debugStats.follow = `第${this.i}/${this.total}步 ${this.mode}`;
+      if (this.i >= this.total) {
+        this.celebrate();
+      } else {
+        this.showStep(this.i);
+      }
+    });
+  }
+
   private updateAuto(dt: number): void {
     if (this.frozen || this.countdown !== null) return;
-    if (this.animating) return; // 动画自然播完（冻结时停在完成姿态）
+    if (this.animating) return; // 停顿计时只在动画结束后推进
     if (this.i >= this.total) {
       this.celebrate();
       return;
     }
     this.autoElapsed += dt;
-    if (this.autoElapsed >= SPEEDS[this.speed]) {
-      this.autoElapsed = 0;
-      const step = this.steps[this.i];
-      this.animating = true;
-      void cubeView.turnLayer(step, this.rg, ANIM_PLAY).then(() => {
-        this.animating = false;
-        this.i++;
-        debugStats.follow = `第${this.i}/${this.total}步 ${this.mode}`;
-        if (this.i >= this.total) {
-          this.celebrate();
-        } else {
-          this.showStep(this.i);
-        }
-      });
+    if (this.autoElapsed >= this.dwellSec()) {
+      this.playAutoStep();
     }
   }
 }

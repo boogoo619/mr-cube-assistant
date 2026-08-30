@@ -62,10 +62,11 @@ export class KeyboardDebugSystem extends createSystem({}) {
       const st = followFlow?.getState();
       if (st) followFlow?.setMode(st.mode === 'auto' ? 'manual' : 'auto');
     }
-    if (kb.getKeyDown('Digit1')) followFlow?.setSpeed(0);
-    if (kb.getKeyDown('Digit2')) followFlow?.setSpeed(1);
-    if (kb.getKeyDown('Digit3')) followFlow?.setSpeed(2);
+    if (kb.getKeyDown('Digit1')) followFlow?.speedStep(-1); // 慢一点
+    if (kb.getKeyDown('Digit2')) followFlow?.speedReset(); // 常速
+    if (kb.getKeyDown('Digit3')) followFlow?.speedStep(1); // 快一点
     if (kb.getKeyDown('KeyR')) followFlow?.requestRescan();
+    if (kb.getKeyDown('KeyC')) followFlow?.debugCelebrate();
     if (kb.getKeyDown('KeyS')) {
       void solverClient.scramble().then(({ cells }) => scanFlow?.debugInject(cells));
     }

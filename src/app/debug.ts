@@ -11,6 +11,8 @@ export interface DebugStats {
   det: string;
   solver: string;
   follow: string;
+  /** 最近一次六面校验的结论（粘性显示，直到下次校验覆盖） */
+  validation: string;
 }
 
 export const debugStats: DebugStats = {
@@ -21,9 +23,10 @@ export const debugStats: DebugStats = {
   det: '-',
   solver: '-',
   follow: '-',
+  validation: '未运行',
 };
 
-const RING_SIZE = 6;
+const RING_SIZE = 14;
 export const debugLines: string[] = [];
 let hudDirty = true;
 

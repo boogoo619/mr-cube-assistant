@@ -25,7 +25,7 @@ import {
   type Entity,
 } from '@iwsdk/core';
 import { ViewfinderTag } from '../app/tags';
-import { detection, type DetectionState, flowPhase } from '../app/state';
+import { detection, type DetectionState, flowPhase, viewfinderVisible } from '../app/state';
 import { layoutRoot } from '../app/layout';
 import { detectFace, type DetectPrior } from '../lib/vision/lattice-detector';
 import { COLOR_HEX } from '../app/text-panel';
@@ -60,6 +60,9 @@ export class ViewfinderService {
   overlayMesh: Mesh;
   group = new Group();
   deviceId = '';
+  /** 流程期望透明度（扫描进入/转场淡出）与用户显示开关分离，乘算生效 */
+  private flowOpacity = 1;
+  private userVisible = true;
 
   constructor() {
     this.canvas = document.createElement('canvas');
@@ -114,9 +117,21 @@ export class ViewfinderService {
     return this.entity.getValue(CameraSource, 'state') as string;
   }
 
+  /** 流程透明度（begin 置 1 / 转场淡出）；用户关闭显示时隐藏持续生效 */
   setOpacity(v: number): void {
-    this.material.opacity = v;
-    this.group.visible = v > 0.01;
+    this.flowOpacity = v;
+    this.applyVisibility();
+  }
+
+  /** 用户显示开关：只退出渲染，采集与检测照常 */
+  setUserVisible(v: boolean): void {
+    this.userVisible = v;
+    this.applyVisibility();
+  }
+
+  private applyVisibility(): void {
+    this.material.opacity = this.flowOpacity;
+    this.group.visible = this.userVisible && this.flowOpacity > 0.01;
   }
 }
 
@@ -242,6 +257,9 @@ export class ViewfinderFlowSystem extends createSystem({
     if (pendingDeviceId) startViewfinderCamera(pendingDeviceId);
     sys = this;
     this.drawIdleFrame('正在启动相机…');
+    this.cleanupFuncs.push(
+      viewfinderVisible.subscribe((v) => viewfinder.setUserVisible(v)),
+    );
   }
 
   private videoTextureOf(): VideoTexture | null {

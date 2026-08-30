@@ -4,11 +4,23 @@
  *
  * 进入 MR 会话时按头显当前朝向重新锚定：内容永远出现在用户正前方，
  * 不依赖 AR 参考空间的原点朝向（Quest 的 local-floor 初始 yaw 不可控）。
+ *
+ * 层级分三层：layoutRoot 只承担会话锚定（进 MR 摆到正前方）；
+ * dragRoot 承担用户手动拖拽偏移（捏住胶囊手柄移动，GrabSystem 独占写入）；
+ * yawRoot 承担整组朝向（拖动中绕捏点转向头显，CubeSystem 独占写入）。
  */
 
 import { Group, Vector3, type World } from '@iwsdk/core';
 
 export const layoutRoot = new Group();
+
+/** 用户拖拽层：只被 GrabSystem 的 handle 写 position */
+export const dragRoot = new Group();
+dragRoot.name = 'DragRoot';
+
+/** 朝向层：整组绕捏点（胶囊）转向头显，与拖拽层互不覆盖 */
+export const yawRoot = new Group();
+yawRoot.name = 'YawRoot';
 
 const headPos = new Vector3();
 const headDir = new Vector3();

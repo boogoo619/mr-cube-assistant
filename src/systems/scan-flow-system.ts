@@ -11,6 +11,7 @@ import {
   type Cell,
   type Color,
   type FaceLetter,
+  applyRotationToState,
   FACE_FRAME,
   STICKER_SLOTS,
   rotateVec,
@@ -76,6 +77,16 @@ const COLOR_TEXT: Record<Color, string> = {
   blue: '蓝色',
 };
 
+/** 校验失败原因 → 中文解释（HUD 粘性行与日志共用） */
+const VALIDATE_REASON_TEXT: Record<string, string> = {
+  'color-count': '颜色数量不对（某种颜色≠9个，常见：个别贴纸识别错色）',
+  'corner-piece': '角块颜色组合不存在或重复（常见：某面平面内转了90°、个别贴纸错色）',
+  'edge-piece': '棱块颜色组合不存在或重复（常见：某面平面内转了90°、个别贴纸错色）',
+  'corner-twist': '角块朝向不合法（常见：某面平面内转了90°）',
+  'edge-flip': '棱块朝向不合法（常见：某面平面内转了90°）',
+  parity: '角/棱排列奇偶不一致（常见：两枚贴纸互换或错色）',
+};
+
 class ScanFlow {
   state: ScanState = { k: 'await-first' };
   cells: (Color | null)[] = new Array(54).fill(null);
@@ -93,6 +104,7 @@ class ScanFlow {
     this.faces = [];
     this.busy = false;
     this.rg = null;
+    this.solution = null;
     this.lastActionSig = null;
     this.transientPromptUntil = 0;
     solutionReady.value = false;
@@ -100,8 +112,22 @@ class ScanFlow {
     scannedFaces.value = 0;
     scanBaselineReady.value = false;
     flowPhase.value = 'scanning';
-    cubeView.setAllGray();
-    cubeView.setOrientation(0, false);
+    debugStats.validation = '未运行';
+    // 关键：取消上一会话在飞的层转动/示范/庆祝并复位所有块。
+    // 只 setAllGray 不够 —— 在飞转动随后落地会把块转到错误格位，
+    // 之后 lightFace 按槽位点亮就会亮错位置（正面一半灰）。
+    cubeView.hardReset();
+    // 检测状态一并清零：避免任何路径下旧 stable 读数在新相机帧到来前被当成新面
+    detection.value = {
+      ok: false,
+      colors: Array(9).fill(null),
+      stable: false,
+      stableColors: null,
+      seen: false,
+      tooDark: false,
+      tooSmall: false,
+      gridBox: null,
+    };
     placements.set('scan', true);
     resumeViewfinder();
     viewfinder.setOpacity(1);
@@ -119,13 +145,33 @@ class ScanFlow {
   }
 
   debugState(): string {
+    const st = this.state;
     const centers = this.faces.map((f) => COLOR_TEXT[f.center][0]).join('');
-    return `${this.state.k}${this.state.k === 'scan-next' ? this.state.step : ''} busy=${this.busy ? 1 : 0} 面[${centers}]`;
+    const phase =
+      st.k === 'await-first'
+        ? '等待首面'
+        : st.k === 'scan-next'
+          ? `扫描第${Math.min(this.faces.length + 1, 6)}/6面`
+          : st.k === 'validating'
+            ? '校验中'
+            : st.k === 'rescan'
+              ? `重扫${st.faceLetter}面`
+              : st.k === 'baseline'
+                ? '基准锁定(等绿面朝前)'
+                : '转场';
+    return `${phase}｜已扫${this.faces.length}/6${centers ? `[${centers}]` : ''}${this.busy ? '｜busy' : ''}`;
   }
+
+  private statsTimer = 0;
 
   update(dt: number, now: number): void {
     this.tween.update(dt);
-    debugStats.scan = this.debugState();
+    // 状态串按 2Hz 刷新即可，避免逐帧分配字符串
+    this.statsTimer += dt;
+    if (this.statsTimer >= 0.5) {
+      this.statsTimer = 0;
+      debugStats.scan = this.debugState();
+    }
     if (this.transientPromptUntil > 0 && now > this.transientPromptUntil) {
       this.transientPromptUntil = 0;
       this.restorePhasePrompt();
@@ -203,7 +249,7 @@ class ScanFlow {
       Sfx.play('error');
       cubeView.shake();
       this.transientPrompt(SCAN_PROMPTS.duplicate, 2.6, now);
-      debugLog('scan', `重复面提醒：center=${colors[4]} sig=${sig}`);
+      debugLog('scan', `重复面提醒：中心色=${colors[4]} 与已扫面重复，请翻到没扫过的面`);
       return;
     }
     this.lastActionSig = sig;
@@ -212,6 +258,9 @@ class ScanFlow {
 
   private capture(step: number, colors: Color[]): void {
     this.busy = true;
+    // 记录本面颜色签名：首面采集后用户还举着同一面（尚未翻面）时，
+    // scan-next 不得把这张「还在眼前的同一面」误判为重复面。
+    this.lastActionSig = colors.join('');
     const orient = SCAN_ORIENTATIONS[step];
     const mapping = captureMappingOf(orient);
     writeCapture(this.cells, mapping, colors);
@@ -271,36 +320,60 @@ class ScanFlow {
   // ------------------------------------------------------------------
 
   private runValidation(): void {
+    const cellsStr = cellsToString(this.cells);
     const local = validateState(this.cells as readonly Cell[]);
     const rg = standardFrameRotation(this.cells as readonly Cell[]);
-    debugLog('scan', `本地校验 ok=${local.ok} reason=${local.reason ?? '-'} suspect=${local.suspectFace ?? '-'} rg=${rg ?? '-'}`);
     if (!local.ok || rg === undefined) {
+      const why = !local.ok
+        ? `本地校验不通过：${VALIDATE_REASON_TEXT[local.reason ?? ''] ?? local.reason ?? '未知'}${
+            local.suspectFace ? `（猜测可疑面=${local.suspectFace}，仅供参考）` : ''
+          }`
+        : '本地校验通过，但六面中心色与标准配色对不上（常见：翻滚方向与引导不符）';
+      debugStats.validation = `❌ ${why}`;
+      debugLog('scan', `${why}｜状态串=${cellsStr}`);
       this.enterRescan(local.suspectFace ?? this.lastFaceLetter());
       return;
     }
     this.rg = rg;
+    // 关键：把扫描到的 local 系状态转到标准呈现系（绿前白顶红右）再求解，
+    // 这样求解器返回的 moves 直接就是标准系，与 turnLayer/moveInstruction 的
+    // 坐标系约定一致（否则「首面任意」持法下虚拟魔方会照错误层转动，复原不了）。
+    const standardState = applyRotationToState(this.cells as readonly Cell[], rg);
+    const standardStr = cellsToString(standardState);
+    debugStats.validation = `✅ 本地校验通过（rg=${rg}），交求解器…`;
+    debugLog('scan', `本地校验通过 rg=${rg}｜状态串=${cellsStr}｜标准系=${standardStr}`);
     solvingBusy.value = true;
     const t0 = performance.now();
-    debugLog('solver', '开始求解（24 朝向择优）');
+    debugLog('solver', '开始求解（标准系，24 朝向择优）');
     void solverClient
-      .solve(cellsToString(this.cells), 9000)
+      .solve(standardStr, 9000)
       .then((outcome) => {
         solvingBusy.value = false;
+        const ms = Math.round(performance.now() - t0);
         debugLog(
           'solver',
-          `求解完成 ${Math.round(performance.now() - t0)}ms ok=${outcome.ok} 步数=${outcome.moves?.length ?? '-'} B面=${outcome.backMoves ?? '-'}`,
+          `求解完成 ${ms}ms ok=${outcome.ok} 步数=${outcome.moves?.length ?? '-'} B面=${outcome.backMoves ?? '-'}`,
         );
         if (outcome.ok && outcome.moves) {
+          debugStats.validation = `✅ 求解成功：${outcome.moves.length}步（B面${outcome.backMoves}步，${ms}ms）`;
           this.solution = outcome.moves;
           solutionReady.value = true;
           this.enterBaseline();
         } else {
+          const why =
+            outcome.reason === 'no-solution'
+              ? '求解器对校验通过的状态无解（异常：疑似求解器问题，不是扫描问题）'
+              : `求解失败：${outcome.reason ?? '未知原因'}`;
+          debugStats.validation = `❌ ${why}`;
+          debugLog('solver', `${why}｜提示重扫的是最后扫的面，未必是真凶`);
           this.enterRescan((outcome.suspectFace as FaceLetter) ?? this.lastFaceLetter());
         }
       })
       .catch((e) => {
         solvingBusy.value = false;
-        debugLog('solver', `求解异常: ${e instanceof Error ? e.message : String(e)}`);
+        const msg = e instanceof Error ? e.message : String(e);
+        debugStats.validation = `❌ 求解器异常：${msg}（Worker 未就绪/超时会这样）`;
+        debugLog('solver', `求解异常: ${msg}`);
         this.enterRescan(this.lastFaceLetter());
       });
   }
@@ -410,9 +483,10 @@ class ScanFlow {
     Sfx.play('shutter');
     writeCapture(this.cells, st.mapping, colors);
     cubeView.lightFace(st.mapping.slotIndices, colors);
+    debugLog('scan', `重扫${st.faceLetter}面完成，重新校验：colors=${colors.map((c) => c[0]).join('')}`);
     this.setPrompt(SCAN_PROMPTS.validating);
     this.state = { k: 'validating' };
-    window.setTimeout(() => this.runValidation(), 300);
+    window.setTimeout(() => guard('scan', () => this.runValidation()), 300);
   }
 
   // ------------------------------------------------------------------
@@ -451,7 +525,7 @@ class ScanFlow {
   private enterTransition(): void {
     this.state = { k: 'transition' };
     debugLog('scan', '基准锁定通过 → 转场到跟随阶段');
-    Sfx.play('go');
+    Sfx.play('pop'); // 锁定确认音；「开始」信号交给跟随开场的 3-2-1 倒数
     this.tween.add({
       duration: 0.7,
       ease: Ease.inOutQuad,

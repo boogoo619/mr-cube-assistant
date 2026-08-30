@@ -1,9 +1,11 @@
 /**
  * 虚拟魔方 3D 视图 — 贯穿扫描与跟随两阶段的同一个魔方。
  *
- * 层级：root(位置/缩放/摇晃) → body(呈现朝向) → pivot(临时层旋转) / cubies。
+ * 层级：root(位置/缩放/摇晃 + 庆祝舞蹈自转) → tilt(步骤演示倾斜 + 舞蹈蹦跳)
+ * → body(呈现朝向 + 舞蹈压扁伸展) → pivot(临时层旋转) / cubies。
  * 贴纸颜色只在扫描采集时写入；跟随阶段的转动只做网格物理旋转，
  * 转完吸附到精确整数格位（24 旋转群），无累积漂移、无需重新贴色。
+ * 庆祝舞蹈只写 root.rotation / tilt.position / body.scale，保持还原态纯色不变。
  */
 
 import {
@@ -11,6 +13,7 @@ import {
   Color,
   ConeGeometry,
   DoubleSide,
+  Euler,
   Group,
   Matrix4,
   Mesh,
@@ -33,7 +36,9 @@ import {
   type Vec3,
 } from '../lib/cube/model';
 import { COLOR_HEX } from './text-panel';
-import { Ease, TweenManager } from './tween';
+import { CubeDance } from './cube-dance';
+import { Ease, TweenManager, type TweenHandle } from './tween';
+import { STEP_TILT_DURATION, stepTiltOf } from '../lib/follow/step-tilt';
 
 const CUBIE = 0.0548; // 单个块边长（米）
 const GAP = 0.0016; // 块间缝隙
@@ -41,6 +46,21 @@ const STEP = CUBIE + GAP;
 const STICKER = 0.0452;
 const BODY_HALF = CUBIE / 2;
 export const CUBE_EXTENT = STEP * 1.5; // 半边长（含缝）
+
+// 箭头尺寸：环半径大于 CUBE_EXTENT，背面步骤的弧段能露出魔方轮廓外被看到
+const ARROW_RADIUS = 0.112;
+const ARROW_TUBE = 0.0075;
+const ARROW_CONE_R = 0.021;
+const ARROW_CONE_H = 0.056;
+const ARROW_OFFSET = 0.05; // 箭头离面间隙（米）
+const ARROW_ARC = 3.4; // 弧长（弧度）：纯方向指示，不随 90°/180° 变化
+// 180° 双箭头沿旋转轴（面法向）错开 ±GAP：近/远环离面约 2.0cm / 8.0cm
+const ARROW_PAIR_GAP = 0.03;
+const ARROW_PAIR_SCALE_NEAR = 0.85; // 近环缩放
+const ARROW_PAIR_SCALE_FAR = ARROW_PAIR_SCALE_NEAR * 1.2; // 远环整体放大 1.2 倍
+
+/** 180° 转动拆成两个 90° 之间的停顿秒数（让玩家看清中间态） */
+const DOUBLE_TURN_PAUSE = 0.18;
 
 const GRAY = '#8d939e';
 
@@ -71,11 +91,22 @@ interface StickerEntry {
 
 interface CubieEntry {
   group: Group;
+  /** 当前格位（层转动后随 finishTurn 更新） */
   grid: [number, number, number];
+  /** 初始格位（build 时确定，重置复位用，永不变更） */
+  home: readonly [number, number, number];
+}
+
+/** 一支弧形箭头（环 + 锥头）；180° 步骤并排显示两支 */
+interface ArrowUnit {
+  group: Group;
+  cone: Mesh;
 }
 
 export class VirtualCubeView {
   readonly root = new Group();
+  /** 步骤演示倾斜层：仅 setStepTilt / hardReset 写 */
+  readonly tilt = new Group();
   readonly body = new Group();
   private cubies = new Map<string, CubieEntry>();
   private stickers: StickerEntry[] = [];
@@ -97,17 +128,28 @@ export class VirtualCubeView {
     quat: Quaternion;
   } | null = null;
   private arrow = new Group();
+  /** 常驻两支弧单元，按步骤 turns 显隐（零分配） */
+  readonly arrowUnits: ArrowUnit[] = [];
   private arrowMats: MeshBasicMaterial[] = [];
+  private tiltTween: TweenHandle | null = null;
+  private tiltFromQ = new Quaternion();
+  private tiltTargetQ = new Quaternion();
+  private tiltEuler = new Euler();
   private arrowTime = 0;
   private arrowVisible = false;
-  private celebrateT = -1;
+  private dance: CubeDance;
+  /** 面板呼出冻结（含舞蹈，与补间同语义） */
+  private paused = false;
   private shakeT = -1;
   private shakeBase = new Vector3();
   private tempQ = new Quaternion();
   private tempV = new Vector3();
 
   constructor() {
-    this.root.add(this.body);
+    this.tilt.name = 'StepTilt';
+    this.root.add(this.tilt);
+    this.tilt.add(this.body);
+    this.dance = new CubeDance(this.root, this.tilt, this.body);
     this.buildCube();
     this.buildArrow();
   }
@@ -144,10 +186,18 @@ export class VirtualCubeView {
         box.castShadow = false;
         g.add(box);
         this.body.add(g);
-        cubie = { group: g, grid: [slot.pos[0], slot.pos[1], slot.pos[2]] };
+        cubie = {
+          group: g,
+          grid: [slot.pos[0], slot.pos[1], slot.pos[2]],
+          home: [slot.pos[0], slot.pos[1], slot.pos[2]],
+        };
         this.cubies.set(key, cubie);
       }
-      const material = new MeshBasicMaterial({ color: GRAY, toneMapped: false });
+      const material = new MeshBasicMaterial({
+        color: GRAY,
+        toneMapped: false,
+        side: DoubleSide,
+      });
       const mesh = new Mesh(stickerGeo, material);
       const n = slot.normal;
       mesh.position.set(
@@ -192,7 +242,42 @@ export class VirtualCubeView {
     }
     this.arrowVisible = false;
     this.arrow.visible = false;
-    this.celebrateT = -1;
+    this.dance.stop();
+  }
+
+  /**
+   * 彻底重置（重新扫描入口）：取消在飞的层转动 / 示范翻滚 / 朝向补间，
+   * 所有块回初始格位与朝向，贴纸全部回灰。
+   *
+   * 不做这一步的话，重置时在飞的层转动会在之后落地（finishTurn 把一层块
+   * 吸附到转过的格位），而扫描采集是按「槽位下标」点亮贴纸的 —— 块已不在
+   * 原位，点亮就会落到错误的面上：正面一半亮、一半灰。
+   */
+  hardReset(): void {
+    const turn = this.turn;
+    if (turn) {
+      // 先把 pivot 转角清零，受影响的块以原姿态归还 body（消除中途旋转）
+      turn.pivot.quaternion.identity();
+      turn.pivot.updateMatrixWorld(true);
+      for (const c of turn.affected) this.body.attach(c.group);
+      this.body.remove(turn.pivot);
+      this.turn = null;
+    }
+    // 取消全部补间：层转动/朝向补间的 onComplete 从此不再触发（Promise 不 resolve）
+    this.tween.cancelAll();
+    this.tiltTween = null; // cancelAll 已回收句柄，引用作废；归零态以此处为权威
+    this.dance.stop(); // 庆祝舞姿归零（与 stopCelebrate 双保险，幂等）
+    this.tilt.quaternion.identity();
+    this.demo = null;
+    this.orientTweenActive = false;
+    this.body.quaternion.identity();
+    this.restingQuat.identity();
+    for (const c of this.cubies.values()) {
+      c.group.position.set(c.home[0] * STEP, c.home[1] * STEP, c.home[2] * STEP);
+      c.group.quaternion.identity();
+      c.grid = [c.home[0], c.home[1], c.home[2]];
+    }
+    this.setAllGray();
   }
 
   /** 采集点亮：变色 + 白闪 + 尺寸弹跳 */
@@ -303,6 +388,7 @@ export class VirtualCubeView {
   /**
    * 转动 move（标准系）对应的层；rg 为扫描基准旋转（局部→标准）。
    * reverse=true 时倒放（手动循环复位）。
+   * turns=2（180°）拆成「90° → 短暂停顿 → 90°」，让玩家看清每一步。
    */
   turnLayer(move: Move, rg: number, duration: number, reverse = false): Promise<void> {
     if (this.turn) return Promise.resolve();
@@ -318,21 +404,59 @@ export class VirtualCubeView {
     this.body.add(pivot);
     for (const c of affected) pivot.attach(c.group);
 
-    const angle = (-Math.PI / 2) * move.turns * (reverse ? -1 : 1);
+    // turns=3 表示逆 90°：动画走最短路径（反向 90°），而不是顺时针实转 270°
+    let quarters = move.turns * (reverse ? -1 : 1);
+    if (quarters === 3) quarters = -1;
+    else if (quarters === -3) quarters = 1;
+    const angle = (-Math.PI / 2) * quarters;
     const quat = new Quaternion();
     this.turn = { pivot, axis, angle, affected, quat };
     const isDouble = move.turns === 2;
 
     return new Promise((resolve) => {
+      if (!isDouble) {
+        this.tween.add({
+          duration,
+          ease: Ease.outCubic,
+          onUpdate: (t) => {
+            this.turn?.pivot.quaternion.setFromAxisAngle(axis, angle * t);
+          },
+          onComplete: () => {
+            this.finishTurn();
+            resolve();
+          },
+        });
+        return;
+      }
+
+      // 180°：第一段 90° → 停顿 → 第二段 90°（总时长 = duration + 停顿）
+      const half = angle / 2;
+      const halfDuration = duration / 2;
+      const playSecondHalf = (): void => {
+        this.tween.add({
+          duration: halfDuration,
+          ease: Ease.inOutQuad,
+          onUpdate: (t) => {
+            this.turn?.pivot.quaternion.setFromAxisAngle(axis, half + half * t);
+          },
+          onComplete: () => {
+            this.finishTurn();
+            resolve();
+          },
+        });
+      };
       this.tween.add({
-        duration,
-        ease: isDouble ? Ease.inOutQuad : Ease.outCubic,
+        duration: halfDuration,
+        ease: Ease.inOutQuad,
         onUpdate: (t) => {
-          this.turn?.pivot.quaternion.setFromAxisAngle(axis, angle * t);
+          this.turn?.pivot.quaternion.setFromAxisAngle(axis, half * t);
         },
         onComplete: () => {
-          this.finishTurn();
-          resolve();
+          this.tween.add({
+            duration: DOUBLE_TURN_PAUSE,
+            onUpdate: () => {},
+            onComplete: playSecondHalf,
+          });
         },
       });
     });
@@ -351,10 +475,12 @@ export class VirtualCubeView {
         Math.round(c.group.position.y / STEP) * STEP,
         Math.round(c.group.position.z / STEP) * STEP,
       );
+      // 四元数 q 与 -q 表示同一朝向，但 q.dot(-q) = -1；这里必须取绝对值，
+      // 否则累积符号为负的 cubie 会被吸附到错误朝向，贴纸法线朝内 → 被背面剔除 → "色块消失"。
       let bestQ = SNAP_QUATS[0];
-      let bestDot = -2;
+      let bestDot = -1;
       for (const q of SNAP_QUATS) {
-        const d = q.dot(c.group.quaternion);
+        const d = Math.abs(q.dot(c.group.quaternion));
         if (d > bestDot) {
           bestDot = d;
           bestQ = q;
@@ -388,7 +514,7 @@ export class VirtualCubeView {
       const st = this.stickers[slot.index];
       const owner = this.cubieOf(slot.pos);
       const hit = owner ? inLayer.has(owner.group) : false;
-      st.dim = on ? (hit ? 1.12 : 0.24) : 1;
+      st.dim = on ? (hit ? 1.12 : 0.85) : 1;
       this.applyStickerColor(st);
     }
   }
@@ -397,7 +523,7 @@ export class VirtualCubeView {
     return this.cubies.get(vecKey(pos));
   }
 
-  /** 在 move 层外侧贴弧形箭头（turns=1 顺 / 3 逆 / 2 半圈） */
+  /** 在 move 层外侧贴弧形箭头（turns=1 顺 / 3 逆 / 2 半圈=双平行箭头） */
   setArrow(move: Move, rg: number, visible: boolean): void {
     this.arrowVisible = visible;
     this.arrow.visible = visible;
@@ -405,57 +531,91 @@ export class VirtualCubeView {
     const localAxis = rotateVec(invertRotation(rg), FACE_FRAME[move.face].n);
     const n = new Vector3(localAxis[0], localAxis[1], localAxis[2]);
 
-    // 弧面基：x 轴取与 n 垂直且尽量水平的方向
+    // 弧面基：x 轴取与 n 垂直且尽量水平的方向（局部 z 轴 = n = 旋转轴）
     const helper = Math.abs(n.y) > 0.9 ? new Vector3(0, 0, 1) : new Vector3(0, 1, 0);
     const bx = new Vector3().crossVectors(helper, n).normalize();
     const by = new Vector3().crossVectors(n, bx).normalize();
     const m = new Matrix4().makeBasis(bx, by, n);
     this.arrow.quaternion.setFromRotationMatrix(m);
     this.arrow.position.set(
-      n.x * (CUBE_EXTENT + 0.016),
-      n.y * (CUBE_EXTENT + 0.016),
-      n.z * (CUBE_EXTENT + 0.016),
+      n.x * (CUBE_EXTENT + ARROW_OFFSET),
+      n.y * (CUBE_EXTENT + ARROW_OFFSET),
+      n.z * (CUBE_EXTENT + ARROW_OFFSET),
     );
-    // 箭头朝向：CW（顺时针）= -θ；turns=3 时反向
+    // 箭头朝向：CW（顺时针）；turns=3 时反向。180° 双箭头同向（半圈无顺逆差异）
     const cw = move.turns !== 3;
-    this.arrow.userData.cw = cw;
-    this.applyArrowDirection();
+    const double = move.turns === 2;
+    for (let i = 0; i < this.arrowUnits.length; i++) {
+      const unit = this.arrowUnits[i];
+      unit.group.visible = double || i === 0;
+      // 180° 双箭头共轴：都绕面法向 n（局部 z 轴）旋转，i=0 近环、i=1 远环（放大 1.2 倍）
+      unit.group.position.set(0, 0, double ? (i * 2 - 1) * ARROW_PAIR_GAP : 0);
+      unit.group.scale.setScalar(double ? (i === 1 ? ARROW_PAIR_SCALE_FAR : ARROW_PAIR_SCALE_NEAR) : 1);
+      this.applyArrowDirection(unit, cw);
+    }
   }
 
-  private applyArrowDirection(): void {
-    const cw = this.arrow.userData.cw !== false;
-    const arcObj = this.arrow.children[0] as Mesh;
-    const cone = this.arrow.children[1] as Mesh;
-    const arc = 3.4; // 弧度
-    // 圆环从 0 到 arc；锥体放在 CW 行进方向的"前端"
-    const theta = cw ? 0 : arc;
-    const r = 0.078;
-    cone.position.set(r * Math.cos(theta), r * Math.sin(theta), 0);
+  private applyArrowDirection(unit: ArrowUnit, cw: boolean): void {
+    // 圆环从 0 到 ARROW_ARC；锥体放在行进方向的"前端"
+    const theta = cw ? 0 : ARROW_ARC;
+    unit.cone.position.set(ARROW_RADIUS * Math.cos(theta), ARROW_RADIUS * Math.sin(theta), 0);
     // CW 切向 = (sinθ, -cosθ)；CCW = (-sinθ, cosθ)
     const tx = cw ? Math.sin(theta) : -Math.sin(theta);
     const ty = cw ? -Math.cos(theta) : Math.cos(theta);
     const ang = Math.atan2(ty, tx);
-    cone.rotation.set(0, 0, ang - Math.PI / 2);
-    arcObj.rotation.z = 0;
+    unit.cone.rotation.set(0, 0, ang - Math.PI / 2);
   }
 
   private buildArrow(): void {
-    const mat = new MeshBasicMaterial({
-      color: 0xffffff,
-      transparent: true,
-      opacity: 0.95,
-      toneMapped: false,
-      side: DoubleSide,
-      depthTest: true,
-    });
-    const mat2 = mat.clone();
-    this.arrowMats = [mat, mat2];
-    const torus = new Mesh(new TorusGeometry(0.078, 0.0058, 10, 48, 3.4), mat);
-    const cone = new Mesh(new ConeGeometry(0.017, 0.046, 18), mat2);
-    this.arrow.add(torus, cone);
+    for (let i = 0; i < 2; i++) {
+      const mat = new MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.95,
+        toneMapped: false,
+        side: DoubleSide,
+        depthTest: true,
+      });
+      const group = new Group();
+      group.visible = false;
+      const torus = new Mesh(new TorusGeometry(ARROW_RADIUS, ARROW_TUBE, 10, 48, ARROW_ARC), mat);
+      const cone = new Mesh(new ConeGeometry(ARROW_CONE_R, ARROW_CONE_H, 18), mat);
+      group.add(torus, cone);
+      this.arrow.add(group);
+      this.arrowUnits.push({ group, cone });
+      this.arrowMats.push(mat);
+    }
     this.arrow.visible = false;
     this.arrow.renderOrder = 5;
     this.body.add(this.arrow);
+  }
+
+  // ------------------------------------------------------------------
+  // 步骤演示整体倾斜
+  // ------------------------------------------------------------------
+
+  /**
+   * 按步骤目标面小幅旋转整个魔方，露出该面与箭头。映射与 rg 无关：
+   * 倾斜层在 body 外（呈现系），步骤面法向恒为标准系法向（见 step-tilt.ts）。
+   * 纯视觉：不返回 Promise、不计入 isAnimating，绝不阻塞步骤推进。
+   */
+  setStepTilt(move: Move | null, animated = true): void {
+    const { x, y } = stepTiltOf(move);
+    this.tiltTargetQ.setFromEuler(this.tiltEuler.set(x, y, 0));
+    this.tiltTween?.cancel(); // 单句柄作废（不能 cancelAll，会杀在飞层转动）
+    this.tiltTween = null;
+    if (!animated || this.tilt.quaternion.angleTo(this.tiltTargetQ) < 1e-3) {
+      this.tilt.quaternion.copy(this.tiltTargetQ);
+      return;
+    }
+    const from = this.tiltFromQ.copy(this.tilt.quaternion); // 重入从当前值续走
+    this.tiltTween = this.tween.add({
+      duration: STEP_TILT_DURATION,
+      ease: Ease.inOutQuad,
+      onUpdate: (t) => {
+        this.tilt.quaternion.slerpQuaternions(from, this.tiltTargetQ, t);
+      },
+    });
   }
 
   // ------------------------------------------------------------------
@@ -469,11 +629,18 @@ export class VirtualCubeView {
   }
 
   startCelebrate(): void {
-    this.celebrateT = 0;
+    this.dance.start();
+  }
+
+  /** 暂停/恢复补间与庆祝舞蹈（跟随面板呼出/收起驱动） */
+  setPaused(v: boolean): void {
+    this.paused = v;
+    this.tween.setPaused(v);
   }
 
   stopCelebrate(): void {
-    this.celebrateT = -1;
+    this.dance.stop();
+    // 庆祝期间无人写颜色，此处循环是零成本安全网
     for (const st of this.stickers) this.applyStickerColor(st);
   }
 
@@ -529,14 +696,7 @@ export class VirtualCubeView {
       for (const m of this.arrowMats) m.opacity = pulse;
     }
 
-    if (this.celebrateT >= 0) {
-      this.celebrateT += dt;
-      for (let i = 0; i < this.stickers.length; i++) {
-        const st = this.stickers[i];
-        const hue = (this.celebrateT * 0.22 + i / 54) % 1;
-        st.material.color.setHSL(hue, 0.85, 0.6);
-      }
-    }
+    if (this.dance.active && !this.paused) this.dance.update(dt);
   }
 
   /** 相对 root 的局部点（调试/对位用） */

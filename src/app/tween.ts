@@ -53,6 +53,12 @@ export class TweenHandle {
 export class TweenManager {
   private pool: TweenHandle[] = [];
   private active: TweenHandle[] = [];
+  private paused = false;
+
+  /** 暂停/恢复全部补间（面板呼出时冻结当前动画，恢复后自然续走） */
+  setPaused(v: boolean): void {
+    this.paused = v;
+  }
 
   add(config: TweenConfig): TweenHandle {
     const handle = this.pool.pop() ?? new TweenHandle();
@@ -63,6 +69,7 @@ export class TweenManager {
   }
 
   update(dt: number): void {
+    if (this.paused) return;
     for (let i = this.active.length - 1; i >= 0; i--) {
       const tw = this.active[i];
       if (!tw.active) {
@@ -82,6 +89,13 @@ export class TweenManager {
         done?.();
       }
     }
+  }
+
+  /** 取消全部活动补间（重置用）：onComplete 不再触发，句柄回池复用 */
+  cancelAll(): void {
+    for (const tw of this.active) tw.cancel();
+    this.pool.push(...this.active);
+    this.active.length = 0;
   }
 
   get busyCount(): number {

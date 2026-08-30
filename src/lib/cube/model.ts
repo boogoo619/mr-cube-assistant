@@ -473,6 +473,23 @@ const permParity = (perm: number[]): number => {
   return swaps % 2;
 };
 
+/**
+ * 六面中心块的"标准面"置换奇偶。
+ *
+ * 角块置换在整体旋转下恒为偶（立方体旋转群作用于 8 个顶点恒为偶置换），
+ * 而棱块置换奇偶会随整体旋转翻转；中心块置换奇偶恰好与棱块置换奇偶相等，
+ * 因此用它做补偿项即可让奇偶校验对整体朝向不变。
+ */
+const centerParity = (state: CubeState): number => {
+  const perm: number[] = [];
+  for (const face of FACE_LETTERS) {
+    const color = state[faceletIndex(face, 1, 1)];
+    if (!color) return 1; // 防御：颜色计数检查已保证非空，正常不会走到
+    perm.push(FACE_LETTERS.indexOf(COLOR_TO_LETTER[color]));
+  }
+  return permParity(perm);
+};
+
 export function validateState(state: CubeState): ValidationResult {
   // 1) 颜色计数：每种 9 个
   const counts = new Map<Color, number>();
@@ -578,8 +595,8 @@ export function validateState(state: CubeState): ValidationResult {
     return { ok: false, reason: 'edge-flip', suspectFace: topSuspect(edgeFaces) };
   }
 
-  // 4) 置换奇偶一致
-  if (permParity(cornerPerm) !== permParity(edgePerm)) {
+  // 4) 置换奇偶一致（角 XOR 棱 必须等于中心置换奇偶，保证对整体朝向不变）
+  if ((permParity(cornerPerm) ^ permParity(edgePerm)) !== centerParity(state)) {
     const all = new Map<FaceLetter, number>(cornerFaces);
     for (const [f, n] of edgeFaces) all.set(f, (all.get(f) ?? 0) + n);
     return { ok: false, reason: 'parity', suspectFace: topSuspect(all) };

@@ -18,6 +18,8 @@ export interface HandSnapshot {
   pinkyMC: Vector3;
   /** 手背法向（远离掌心） */
   backNormal: Vector3;
+  /** 掌平面侧向轴：食指（拇指）侧 → 小指侧（单位向量），姿态无关的解剖方向 */
+  sideAxis: Vector3;
 }
 
 export const makeHandSnapshot = (): HandSnapshot => ({
@@ -28,6 +30,7 @@ export const makeHandSnapshot = (): HandSnapshot => ({
   indexMC: new Vector3(),
   pinkyMC: new Vector3(),
   backNormal: new Vector3(0, 1, 0),
+  sideAxis: new Vector3(1, 0, 0),
 });
 
 const tmpA = new Vector3();
@@ -76,6 +79,8 @@ export function sampleHand(
     tmpA.subVectors(out.indexMC, out.wrist);
     tmpB.subVectors(out.pinkyMC, out.wrist);
     out.backNormal.crossVectors(tmpA, tmpB).normalize();
+    // 侧向轴：食指侧 → 小指侧（两掌骨连线，位于掌平面内）
+    out.sideAxis.subVectors(out.pinkyMC, out.indexMC).normalize();
     const thumb = joint('thumb-metacarpal');
     if (thumb) {
       tmpA.set(thumb.transform.position.x, thumb.transform.position.y, thumb.transform.position.z);
@@ -91,4 +96,27 @@ export function sampleHand(
     out.tracked = false;
   }
   return out;
+}
+
+/**
+ * 关闭框架自带的双手渲染模型（省逐帧关节矩阵同步与蒙皮绘制）。
+ * 关节追踪、pinch 抓取与面板判定都读 XR 关节数据，不依赖该视觉模型。
+ */
+export function disableHandVisuals(world: World): void {
+  const hand = world.input.xr.visualAdapters.hand;
+  hand.left.toggleVisual(false);
+  hand.right.toggleVisual(false);
+}
+
+/**
+ * 把已创建的手部视觉模型移出场景图（幂等，未创建/已移除时零开销），需每帧调用。
+ * 兜底 disableHandVisuals：XRInputManager 每帧强制 model.visible = isPrimary，
+ * 绕过 toggleVisual 的禁用标志；移出场景图后该强制写不再产生渲染。
+ */
+export function stripHandVisualModels(world: World): void {
+  const hand = world.input.xr.visualAdapters.hand;
+  const left = hand.left.visual?.model;
+  const right = hand.right.visual?.model;
+  if (left?.parent) left.removeFromParent();
+  if (right?.parent) right.removeFromParent();
 }

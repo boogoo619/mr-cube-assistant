@@ -49,8 +49,11 @@ export const solvingBusy = signal(false);
 /** 跟随阶段模式 */
 export type PlayMode = 'auto' | 'manual';
 export const followMode = signal<PlayMode>('auto');
-export const speedIndex = signal(1); // 0 悠闲 / 1 标准 / 2 熟练
 export const panelExpanded = signal(false);
+
+/** 用户显示开关（校准环节手背面板切换）：只停渲染，不影响采集与检测 */
+export const viewfinderVisible = signal(true);
+export const hudVisible = signal(true);
 
 // ---- 跨系统事件（打破系统间循环依赖） ----
 

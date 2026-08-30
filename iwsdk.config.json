@@ -29,7 +29,9 @@
     },
     "features": {
       "locomotion": false,
-      "grabbing": false,
+      "grabbing": {
+        "useHandPinchForGrab": true
+      },
       "physics": false,
       "sceneUnderstanding": false,
       "environmentRaycast": false,
